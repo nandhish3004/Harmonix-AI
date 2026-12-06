@@ -61,8 +61,9 @@ export async function updateSession(request: NextRequest) {
   // Note: if supabase is not yet configured with real credentials (placeholder), allow access in dev mode so the developer can evaluate the screens
   const isPlaceholderConfig =
     supabaseUrl.includes("placeholder") || supabaseAnonKey.includes("placeholder");
+  const isGuestSession = request.cookies.get("harmonix_guest")?.value === "1";
 
-  if (!user && isDiagnosticRoute && !isPlaceholderConfig) {
+  if (!user && isDiagnosticRoute && !isPlaceholderConfig && !isGuestSession) {
     const url = request.nextUrl.clone();
     url.pathname = "/auth";
     url.searchParams.set("redirectTo", pathname);

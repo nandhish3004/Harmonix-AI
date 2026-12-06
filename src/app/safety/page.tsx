@@ -25,8 +25,10 @@ import {
   getStoredPlateGeometry,
   getStoredStandoffs,
   getStoredThickness,
+  hasStoredScan,
   MaterialData,
 } from "@/utils/physics";
+import { getUiCopy } from "@/utils/i18n";
 import { TestGuide } from "@/components/guide/TestGuide";
 import { useAutoAdvance } from "@/context/autopilot";
 
@@ -297,7 +299,7 @@ export default function ComponentSafetyPage() {
     <div className="min-h-screen flex flex-col select-none transition-colors duration-200">
       <HudHeader
         title="Part Safety"
-        step="SCREEN 07 // 10"
+        step="PHASE 2 // ANALYZE"
         backHref="/modes"
         rightAction={
           <button
@@ -306,7 +308,7 @@ export default function ComponentSafetyPage() {
               setStandoffs([]);
               setAiNote(null);
             }}
-            className="w-9 h-9 flex items-center justify-center rounded-full bg-slate-100 dark:bg-[#15282C] border border-slate-200 dark:border-[#294044] text-slate-600 dark:text-[#8C999A]"
+            className="w-10 h-10 flex items-center justify-center rounded-full bg-slate-100 dark:bg-[#15282C] border border-slate-200 dark:border-[#294044] text-slate-600 dark:text-[#8C999A]"
             title="Reset"
           >
             <RotateCcw className="w-4 h-4" />
@@ -315,6 +317,11 @@ export default function ComponentSafetyPage() {
       />
 
       <div className="p-4 space-y-4 flex-1 flex flex-col">
+        {!hasStoredScan() && (
+          <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-700/40 text-xs font-medium text-amber-800 dark:text-amber-200">
+            {getUiCopy().common.sampleNotice}
+          </div>
+        )}
         <TestGuide kind="safety" open={guideOpen} onDone={() => setGuideOpen(false)} />
         <ChamferedCard
           variant={isSafe ? "safe" : "danger"}
@@ -411,7 +418,7 @@ export default function ComponentSafetyPage() {
           <div className="absolute bottom-2 left-3 pointer-events-none text-[9px] font-mono text-slate-600 dark:text-[#8C999A] bg-white/80 dark:bg-[#0D191C]/80 px-2 py-0.5 rounded">
             {isAddingStandoff
               ? "TAP ANY RED ZONE TO ADD A VIRTUAL STANDOFF SCREW"
-              : `GREEN = SAFE • RED = ANTINODE${pinnActive ? " • PYTORCH PINN ACTIVE" : ""}`}
+              : `GREEN = SAFE • RED = HIGH SHAKE${pinnActive ? " • AI ACTIVE" : ""}`}
           </div>
         </div>
 
@@ -465,7 +472,15 @@ export default function ComponentSafetyPage() {
                     {s}
                   </span>
                 </div>
-                <div className="text-[10px] truncate">{c.name}</div>
+                <div className="text-[10px] truncate">
+                  {c.id === "comp-1"
+                    ? getUiCopy().common.cards.compCrystal
+                    : c.id === "comp-2"
+                    ? getUiCopy().common.cards.compCpu
+                    : c.id === "comp-3"
+                    ? getUiCopy().common.cards.compCap
+                    : c.name}
+                </div>
               </button>
             );
           })}
@@ -474,19 +489,19 @@ export default function ComponentSafetyPage() {
         {/* Placement Telemetry Specs (Kirchhoff-Love + Basquin Fatigue) */}
         <ChamferedCard className="p-3.5 space-y-2">
           <div className="flex items-center justify-between text-xs font-mono">
-            <span className="text-slate-500 dark:text-[#8C999A]">Screws made board stiffer by:</span>
+            <span className="text-slate-500 dark:text-[#8C999A]">{getUiCopy().common.cards.stiffeningBoost}</span>
             <span className="text-slate-900 dark:text-[#F5FDFF] font-bold">
               {stiffeningDeltaHz > 0 ? `+${stiffeningDeltaHz} Hz` : "0 Hz"}
             </span>
           </div>
           <div className="flex items-center justify-between text-xs font-mono">
-            <span className="text-slate-500 dark:text-[#8C999A]">Shaking strength:</span>
+            <span className="text-slate-500 dark:text-[#8C999A]">{getUiCopy().common.cards.shakingStrength}</span>
             <span className="text-sky-700 dark:text-[#DDF0C2] font-bold">
               {activeMech.rmsAccelG.toFixed(2)} G · {activeMech.vonMisesMpa.toFixed(1)} MPa
             </span>
           </div>
           <div className="flex items-center justify-between text-xs font-mono">
-            <span className="text-slate-500 dark:text-[#8C999A]">Life before cracking:</span>
+            <span className="text-slate-500 dark:text-[#8C999A]">{getUiCopy().common.cards.fatigueLife}</span>
             <span className={isSafe ? "text-emerald-700 dark:text-[#4ADE80] font-bold" : "text-red-700 dark:text-[#FF4444] font-bold"}>
               {activeMech.fatigueLifeCycles >= 1_000_000
                 ? "> 1,000,000 CYCLES"

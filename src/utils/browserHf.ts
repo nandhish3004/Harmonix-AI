@@ -441,7 +441,7 @@ export interface BrowserObjectDetection {
 
 export async function detectObjectInBrowser(
   imageBlob: Blob,
-  timeoutMs = 900
+  timeoutMs = 2500
 ): Promise<BrowserObjectDetection | null> {
   if (typeof window === "undefined") return null;
   // If YOLOS-Tiny hasn't been loaded yet, warm it in background without blocking the UI
@@ -615,7 +615,7 @@ export interface BrowserAudioClassification {
 
 export async function classifyAudioInBrowser(
   samples16k: Float32Array,
-  timeoutMs = 900
+  timeoutMs = 2500
 ): Promise<BrowserAudioClassification | null> {
   if (typeof window === "undefined" || samples16k.length < 512 || !audioPipePromise) return null;
   try {

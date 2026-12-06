@@ -16,7 +16,9 @@ import {
   getStoredPlateGeometry,
   getStoredStandoffs,
   getStoredThickness,
+  hasStoredScan,
 } from "@/utils/physics";
+import { getUiCopy } from "@/utils/i18n";
 
 export default function StressHeatmapPage() {
   const router = useRouter();
@@ -166,8 +168,8 @@ export default function StressHeatmapPage() {
     <div className="min-h-screen bg-slate-50 dark:bg-[#0D191C] flex flex-col transition-colors duration-200">
       <HudHeader
         title="STRESS HEATMAP"
-        step="SCREEN 08 // 10"
-        subtitle="Kirchhoff-Love von Mises Tensor"
+        step="PHASE 2 // ANALYZE"
+        subtitle="Surface Bending Stress Map"
         backHref="/safety"
         rightAction={
           <HudBadge variant={isSafe ? "safe" : "danger"} dot>
@@ -177,8 +179,14 @@ export default function StressHeatmapPage() {
       />
 
       <div className="p-4 space-y-4 flex-1 flex flex-col">
+        {!hasStoredScan() && (
+          <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-700/40 text-xs font-medium text-amber-800 dark:text-amber-200">
+            {getUiCopy().common.sampleNotice}
+          </div>
+        )}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
         {/* Heatmap Viewport Frame */}
-        <div className="relative w-full aspect-square bg-slate-100 dark:bg-[#101F23] rounded-[16px] border border-slate-300 dark:border-[#294044] overflow-hidden flex items-center justify-center shadow-md dark:shadow-xl">
+        <div className="relative w-full max-w-[440px] mx-auto aspect-square bg-slate-100 dark:bg-[#101F23] rounded-2xl border border-slate-300 dark:border-[#294044] overflow-hidden flex items-center justify-center shadow-md dark:shadow-xl">
           <canvas ref={canvasRef} className="w-full h-full object-cover" />
 
           {/* Dynamic Hotspot Reticle Marker anchored to computed stress maximum */}
@@ -215,6 +223,7 @@ export default function StressHeatmapPage() {
           </div>
         </div>
 
+        <div className="space-y-4">
         {/* Heatmap Spectrum Gradient Legend */}
         <div className="p-3 bg-white dark:bg-[#15282C] rounded-[12px] border border-slate-200 dark:border-[#294044] space-y-1.5 shadow-sm">
           <div className="flex justify-between text-[10px] font-mono text-slate-600 dark:text-[#8C999A]">
@@ -230,7 +239,7 @@ export default function StressHeatmapPage() {
         <ChamferedCard className="p-3.5 space-y-2">
           <div className="grid grid-cols-2 gap-2 text-xs font-mono">
             <div className="p-2.5 bg-slate-50 dark:bg-[#101F23] rounded-[8px] border border-slate-200 dark:border-[#233A3D]">
-              <span className="text-slate-500 dark:text-[#8C999A] block text-[10px]">PEAK CONCENTRATION</span>
+              <span className="text-slate-500 dark:text-[#8C999A] block text-[10px]">{getUiCopy().common.cards.peakLoad}</span>
               <span className="text-slate-900 dark:text-[#F5FDFF] font-bold text-sm">{peakStressMpa} MPa</span>
               <span className="text-[9px] text-slate-500 dark:text-[#8C999A] block mt-0.5">
                 @ X:{peakCoordsMm.x}mm, Y:{peakCoordsMm.y}mm
@@ -238,10 +247,10 @@ export default function StressHeatmapPage() {
             </div>
 
             <div className="p-2.5 bg-slate-50 dark:bg-[#101F23] rounded-[8px] border border-slate-200 dark:border-[#233A3D]">
-              <span className="text-slate-500 dark:text-[#8C999A] block text-[10px]">ALLOWABLE YIELD (σ_y)</span>
+              <span className="text-slate-500 dark:text-[#8C999A] block text-[10px]">{getUiCopy().common.cards.safeLimit}</span>
               <span className="text-emerald-700 dark:text-[#4ADE80] font-bold text-sm">{yieldStrengthMpa.toFixed(1)} MPa</span>
               <span className="text-[9px] text-sky-700 dark:text-[#DDF0C2] block mt-0.5 font-semibold">
-                SAFETY FACTOR: {safetyFactor}x
+                {getUiCopy().common.cards.safetyFactor}: {safetyFactor}x
               </span>
             </div>
           </div>
@@ -259,6 +268,8 @@ export default function StressHeatmapPage() {
             <span>Continue to Health Check</span>
             <ArrowRight className="w-4 h-4" />
           </HudButton>
+        </div>
+        </div>
         </div>
       </div>
     </div>

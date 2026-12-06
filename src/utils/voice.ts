@@ -27,6 +27,14 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+const LOCALE_MAP: Record<string, string> = {
+  en: "en-US",
+  ta: "ta-IN",
+  hi: "hi-IN",
+  de: "de-DE",
+  ja: "ja-JP",
+};
+
 /** Speaks a sentence and resolves when finished (or immediately if voice is off / unsupported). */
 export function speak(text: string, opts?: { interrupt?: boolean; rate?: number }): Promise<void> {
   return new Promise((resolve) => {
@@ -37,7 +45,8 @@ export function speak(text: string, opts?: { interrupt?: boolean; rate?: number 
     try {
       if (opts?.interrupt !== false) window.speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(text);
-      u.lang = "en-US";
+      const savedLang = window.localStorage.getItem("harmonix_lang") || "en";
+      u.lang = LOCALE_MAP[savedLang] || "en-US";
       u.rate = opts?.rate ?? 0.98;
       u.pitch = 1;
       let done = false;

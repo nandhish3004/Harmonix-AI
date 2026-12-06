@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import math
+import os
 import sys
 import types
 from typing import List, Optional
@@ -46,6 +47,50 @@ _dinov2_processor = None
 _dinov2_model = None
 _ast_extractor = None
 _ast_model = None
+_face_cascade = None
+_board_quad_net = None
+_human_seg_model = None
+
+
+def get_human_seg():
+    """Load MobileNetV3-LRASPP (COCO/VOC class 15 = person) to ignore humans in CV."""
+    global _human_seg_model
+    if _human_seg_model is None:
+        try:
+            import torchvision
+            weights = torchvision.models.segmentation.LRASPP_MobileNet_V3_Large_Weights.DEFAULT
+            _human_seg_model = torchvision.models.segmentation.lraspp_mobilenet_v3_large(weights=weights).eval()
+        except Exception:
+            _human_seg_model = False
+    return _human_seg_model if _human_seg_model is not False else None
+
+
+def get_board_quad_net():
+    global _board_quad_net
+    if _board_quad_net is None:
+        try:
+            from train_quad_10k import BoardQuadNet
+            w_path = os.path.join(os.path.dirname(__file__), "weights", "board_quad_10k.pt")
+            if os.path.exists(w_path):
+                net = BoardQuadNet()
+                net.load_state_dict(torch.load(w_path, map_location="cpu"))
+                net.eval()
+                _board_quad_net = net
+            else:
+                _board_quad_net = False
+        except Exception:
+            _board_quad_net = False
+    return _board_quad_net if _board_quad_net is not False else None
+
+
+def get_face_cascade():
+    global _face_cascade
+    if _face_cascade is None:
+        try:
+            _face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        except Exception:
+            _face_cascade = False
+    return _face_cascade if _face_cascade is not False else None
 
 
 def get_docaligner():
@@ -202,28 +247,26 @@ def _largest_component_mask(fg_score: np.ndarray) -> tuple[np.ndarray, float]:
     otsu = _otsu_threshold(fg_score)
     floor_p = float(np.percentile(fg_score, 52))
     thresh = max(otsu, floor_p)
-    raw_mask = fg_score >= thresh
-    closed = ndi.binary_closing(raw_mask, structure=np.ones((3, 3), dtype=bool))
-    filled = ndi.binary_fill_holes(closed)
-    labeled, num_features = ndi.label(filled)
-    if num_features == 0:
-        return raw_mask, 0.0
-    h, w = filled.shape
+    raw_u8 = (fg_score >= thresh).astype(np.uint8) * 255
+    closed = cv2.morphologyEx(raw_u8, cv2.MORPH_CLOSE, np.ones((3, 3), dtype=np.uint8))
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(closed, connectivity=8)
+    if num_labels <= 1:
+        return raw_u8 > 0, 0.0
+    h, w = closed.shape
     best_label = 1
     best_score = -1.0
-    for lbl in range(1, num_features + 1):
-        comp = labeled == lbl
-        area = float(comp.sum())
-        cys, cxs = np.where(comp)
-        cx_n = float(cxs.mean()) / max(1, w) - 0.5
-        cy_n = float(cys.mean()) / max(1, h) - 0.5
-        # Document-scanner center-weighted scoring rejects corner desk clutter (notebooks/cups)
+    for lbl in range(1, num_labels):
+        area = float(stats[lbl, cv2.CC_STAT_AREA])
+        if area < 16:
+            continue
+        cx_n = float(centroids[lbl, 0]) / max(1, w) - 0.5
+        cy_n = float(centroids[lbl, 1]) / max(1, h) - 0.5
         center_weight = math.exp(-(cx_n * cx_n + cy_n * cy_n) / 0.18)
         score = area * center_weight
         if score > best_score:
             best_score = score
             best_label = lbl
-    mask = labeled == best_label
+    mask = labels == best_label
 
     fg_vals = fg_score[mask]
     bg_vals = fg_score[~mask]
@@ -265,8 +308,8 @@ def _highres_color_saliency(img: Image.Image, dino_fg: np.ndarray, work_w: int =
     skin = _skin_mask_ycbcr(rgb.astype(np.float32))
     col_dist[skin] = 0.0
 
-    # Smooth slightly to suppress sensor noise and glare speckles
-    col_dist = ndi.gaussian_filter(col_dist, sigma=1.4)
+    # Smooth slightly with fast OpenCV GaussianBlur to suppress sensor noise and glare speckles
+    col_dist = cv2.GaussianBlur(col_dist, (5, 5), 1.0)
     c_min, c_max = float(col_dist.min()), float(col_dist.max())
     col_norm = (col_dist - c_min) / max(1e-6, c_max - c_min)
 
@@ -338,28 +381,77 @@ def _order_quad_cw(pts: np.ndarray) -> np.ndarray:
     return np.stack([tl, tr, br, bl], axis=0)
 
 
+def _intersect_lines(p1: np.ndarray, p2: np.ndarray, p3: np.ndarray, p4: np.ndarray) -> Optional[np.ndarray]:
+    """Intersect infinite lines (p1-p2) and (p3-p4)."""
+    x1, y1 = float(p1[0]), float(p1[1])
+    x2, y2 = float(p2[0]), float(p2[1])
+    x3, y3 = float(p3[0]), float(p3[1])
+    x4, y4 = float(p4[0]), float(p4[1])
+    denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
+    if abs(denom) < 1e-5:
+        return None
+    px = ((x1 * y2 - y1 * x2) * (x3 - x4) - (x1 - x2) * (x3 * y4 - y3 * x4)) / denom
+    py = ((x1 * y2 - y1 * x2) * (y3 - y4) - (y1 - y2) * (x3 * y4 - y3 * x4)) / denom
+    return np.array([px, py], dtype=np.float32)
+
+
+def _reconstruct_quad_from_edges(hull: np.ndarray, w: int, h: int) -> Optional[np.ndarray]:
+    """Reconstruct 4-corner quad by intersecting the 4 longest hull edges (recovers occluded corners)."""
+    peri = cv2.arcLength(hull, True)
+    poly = cv2.approxPolyDP(hull, 0.005 * peri, True).reshape(-1, 2).astype(np.float32)
+    n = len(poly)
+    if n < 4:
+        return None
+    if n == 4:
+        return _order_quad_cw(poly)
+    edges = []
+    for i in range(n):
+        a = poly[i]
+        b = poly[(i + 1) % n]
+        length = float(np.linalg.norm(b - a))
+        edges.append((i, length, a, b))
+    top4 = sorted(edges, key=lambda e: e[1], reverse=True)[:4]
+    top4.sort(key=lambda e: e[0])
+    pts = []
+    for k in range(4):
+        e1 = top4[k]
+        e2 = top4[(k + 1) % 4]
+        inter = _intersect_lines(e1[2], e1[3], e2[2], e2[3])
+        if inter is None or inter[0] < -0.25 * w or inter[0] > 1.25 * w or inter[1] < -0.25 * h or inter[1] > 1.25 * h:
+            return None
+        pts.append(inter)
+    quad = np.stack(pts, axis=0)
+    if not cv2.isContourConvex(np.round(quad).astype(np.int32)):
+        return None
+    return _order_quad_cw(quad)
+
+
 def _mask_to_perspective_quad(mask: np.ndarray, target_width: int, target_height: int) -> np.ndarray:
-    """Extract a tight 4-corner perspective quad via OpenCV approxPolyDP / minAreaRect, with PCA fallback."""
+    """Extract a tight 4-corner perspective quad via edge-line intersection / approxPolyDP / minAreaRect."""
     h, w = mask.shape
     mask_u8 = (mask.astype(np.uint8)) * 255
     contours, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if contours:
         largest = max(contours, key=cv2.contourArea)
-        peri = cv2.arcLength(largest, True)
+        hull = cv2.convexHull(largest)
+        sx = target_width / float(max(1, w))
+        sy = target_height / float(max(1, h))
+        reconstructed = _reconstruct_quad_from_edges(hull, w, h)
+        if reconstructed is not None:
+            reconstructed[:, 0] = np.clip(reconstructed[:, 0] * sx, 0, target_width)
+            reconstructed[:, 1] = np.clip(reconstructed[:, 1] * sy, 0, target_height)
+            return reconstructed
+        peri = cv2.arcLength(hull, True)
         for eps in (0.02, 0.035, 0.05):
-            approx = cv2.approxPolyDP(largest, eps * peri, True)
+            approx = cv2.approxPolyDP(hull, eps * peri, True)
             if len(approx) == 4 and cv2.isContourConvex(approx):
                 quad_work = _order_quad_cw(approx.reshape(4, 2))
-                sx = target_width / float(max(1, w - 1))
-                sy = target_height / float(max(1, h - 1))
                 quad_work[:, 0] = np.clip(quad_work[:, 0] * sx, 0, target_width)
                 quad_work[:, 1] = np.clip(quad_work[:, 1] * sy, 0, target_height)
                 return quad_work
-        rect = cv2.minAreaRect(largest)
+        rect = cv2.minAreaRect(hull)
         box = cv2.boxPoints(rect)
         quad_work = _order_quad_cw(box)
-        sx = target_width / float(max(1, w - 1))
-        sy = target_height / float(max(1, h - 1))
         quad_work[:, 0] = np.clip(quad_work[:, 0] * sx, 0, target_width)
         quad_work[:, 1] = np.clip(quad_work[:, 1] * sy, 0, target_height)
         return quad_work
@@ -372,29 +464,33 @@ def _adaptive_canny_quad(rgb_work: np.ndarray, skin_work: np.ndarray, target_wid
     """Extract a 4-corner contour hypothesis from skin-masked auto-Canny + morphological closing."""
     h, w, _ = rgb_work.shape
     gray = cv2.cvtColor(rgb_work.astype(np.uint8), cv2.COLOR_RGB2GRAY)
-    gray[skin_work] = int(np.median(gray))
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     med = float(np.median(blur))
-    lo = int(max(10, 0.66 * med))
-    hi = int(min(255, max(lo + 30, 1.33 * med)))
+    lo = int(max(12, min(45, 0.32 * med)))
+    hi = int(min(220, max(lo + 35, 0.95 * med)))
     edges = cv2.Canny(blur, lo, hi)
-    edges = cv2.dilate(edges, np.ones((3, 3), dtype=np.uint8), iterations=1)
-    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8))
+    # Remove edges inside dilated human/skin mask instead of painting a flat box that creates fake borders
+    human_dil = cv2.dilate((skin_work > 0.45).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    edges[human_dil] = 0
+    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((3, 3), dtype=np.uint8))
     contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return None
     contours = sorted(contours, key=cv2.contourArea, reverse=True)[:4]
+    sx = target_width / float(max(1, w))
+    sy = target_height / float(max(1, h))
     for cnt in contours:
-        area = cv2.contourArea(cnt)
+        hull = cv2.convexHull(cnt)
+        area = cv2.contourArea(hull)
         if area < 0.08 * w * h or area > 0.85 * w * h:
             continue
-        peri = cv2.arcLength(cnt, True)
+        peri = cv2.arcLength(hull, True)
         for eps in (0.025, 0.04, 0.06):
-            approx = cv2.approxPolyDP(cnt, eps * peri, True)
+            approx = cv2.approxPolyDP(hull, eps * peri, True)
             if len(approx) == 4 and cv2.isContourConvex(approx):
                 quad = _order_quad_cw(approx.reshape(4, 2))
-                quad[:, 0] = np.clip(quad[:, 0] * (target_width / float(max(1, w - 1))), 0, target_width)
-                quad[:, 1] = np.clip(quad[:, 1] * (target_height / float(max(1, h - 1))), 0, target_height)
+                quad[:, 0] = np.clip(quad[:, 0] * sx, 0, target_width)
+                quad[:, 1] = np.clip(quad[:, 1] * sy, 0, target_height)
                 return quad
     return None
 
@@ -451,10 +547,17 @@ def _evaluate_quad_intelligence(
     if in_bool.sum() < 20 or out_bool.sum() < 20:
         contrast_score = 0.2
     else:
-        in_med = np.median(rgb_work[in_bool], axis=0)
-        out_med = np.median(rgb_work[out_bool], axis=0)
-        color_diff = float(np.linalg.norm(in_med - out_med)) / 140.0
+        in_mean = np.array(cv2.mean(rgb_work, mask=in_mask)[:3], dtype=np.float32)
+        out_u8 = (out_bool.astype(np.uint8))
+        out_mean = np.array(cv2.mean(rgb_work, mask=out_u8)[:3], dtype=np.float32)
+        color_diff = float(np.linalg.norm(in_mean - out_mean)) / 140.0
         contrast_score = float(np.clip(color_diff, 0.0, 1.0))
+
+        # Reject blank wall regions whose interior color matches the top-border wall background
+        wall_rgb = np.median(rgb_work[: max(4, h // 12), :, :].reshape(-1, 3), axis=0).astype(np.float32)
+        wall_diff = float(np.linalg.norm(in_mean - wall_rgb))
+        if wall_diff < 26.0 and edge_support < 0.72:
+            return {"score": -0.4, "valid": False, "reason": "matches wall background"}
 
     skin_overlap = float(skin_work[in_bool].mean()) if in_bool.any() else 0.0
 
@@ -479,6 +582,12 @@ def _evaluate_quad_intelligence(
     area_prior = 1.0 - min(1.0, abs(area_ratio - 0.42) / 0.42)
     border_pen = max(0, edge_touches - 1) * 0.14
     source_bonus = 0.08 if (source == "docaligner" and edge_support >= 0.30) else 0.0
+    if source == "canny_contour" and edge_support >= 0.65:
+        source_bonus += 0.06
+    if source == "board_quad_10k" and edge_support >= 0.58:
+        source_bonus += 0.05
+    if source.startswith("makeacopy_docquad") and edge_support >= 0.35:
+        source_bonus += 0.12
     score = (
         0.42 * edge_support
         + 0.30 * contrast_score
@@ -520,6 +629,40 @@ async def segment_plate(
     work_w, work_h = 240, 180
     small_rgb = np.asarray(img.resize((work_w, work_h), Image.Resampling.BILINEAR), dtype=np.float32)
     skin_work = _skin_mask_ycbcr(small_rgb)
+    # Pixel-level human exclusion (LRASPP MobileNetV3 person class 15 + Haar face cascade)
+    seg_human = get_human_seg()
+    if seg_human is not None:
+        try:
+            import torchvision
+            small_224 = cv2.resize(np.asarray(img, dtype=np.uint8), (224, 224), interpolation=cv2.INTER_LINEAR)
+            x_h = torchvision.transforms.functional.to_tensor(small_224)
+            x_h = torchvision.transforms.functional.normalize(
+                x_h, mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
+            ).unsqueeze(0)
+            with torch.inference_mode():
+                out_h = seg_human(x_h)["out"]
+                prob224 = torch.softmax(out_h, dim=1)[0, 15].numpy()
+            prob_work = cv2.resize(prob224, (work_w, work_h), interpolation=cv2.INTER_LINEAR)
+            skin_work = np.maximum(skin_work, (prob_work > 0.60).astype(np.float32))
+        except Exception:
+            pass
+    face_cascade_pre = get_face_cascade()
+    if face_cascade_pre is not None:
+        try:
+            g_pre = cv2.cvtColor(small_rgb.astype(np.uint8), cv2.COLOR_RGB2GRAY)
+            faces_pre = face_cascade_pre.detectMultiScale(g_pre, scaleFactor=1.15, minNeighbors=4, minSize=(20, 20))
+            if len(faces_pre) > 0:
+                fmask = np.zeros((work_h, work_w), dtype=np.float32)
+                for (fx, fy, fw, fh) in faces_pre:
+                    x0 = max(0, int(fx - 0.18 * fw))
+                    x1 = min(work_w, int(fx + 1.18 * fw))
+                    y0 = max(0, int(fy - 0.45 * fh))
+                    y1 = min(work_h, int(fy + 1.30 * fh))
+                    fmask[y0:y1, x0:x1] = 1.0
+                skin_work = np.maximum(skin_work, fmask)
+                face_only_mask = fmask
+        except Exception:
+            pass
     gray_work = cv2.cvtColor(small_rgb.astype(np.uint8), cv2.COLOR_RGB2GRAY)
     gx = cv2.Sobel(gray_work, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray_work, cv2.CV_32F, 0, 1, ksize=3)
@@ -529,61 +672,152 @@ async def segment_plate(
 
     candidates: list[tuple[np.ndarray, dict]] = []
 
-    # Hypothesis 1: DocAligner (FastViT-SA24 ONNX)
+    # Hypothesis 0: egdels/makeacopy DocQuadNet-256 (NCNN) + 5x5 Quadratic Peak + EdgeSnapCornerRefiner
+    fast_hit = False
     try:
-        aligner = get_docaligner()
-        bgr_full = cv2.cvtColor(np.asarray(img, dtype=np.uint8), cv2.COLOR_RGB2BGR)
-        doc_pts = aligner(bgr_full)
-        if isinstance(doc_pts, np.ndarray) and doc_pts.shape == (4, 2):
-            iw, ih = img.size
-            doc_scaled = _order_quad_cw(doc_pts).copy()
-            doc_scaled[:, 0] = np.clip(doc_scaled[:, 0] * (target_width / float(max(1, iw))), 0, target_width)
-            doc_scaled[:, 1] = np.clip(doc_scaled[:, 1] * (target_height / float(max(1, ih))), 0, target_height)
+        from docquad_makeacopy import detect_hough_orthogonal_quad, predict_docquad_makeacopy
+
+        mc_res = predict_docquad_makeacopy(
+            np.asarray(img, dtype=np.uint8), target_width, target_height, skin_mask=skin_work
+        )
+        if mc_res is not None:
+            mc_quad = mc_res["quad"]
             ev = _evaluate_quad_intelligence(
-                doc_scaled, small_rgb, skin_work, grad_norm, target_width, target_height, "docaligner"
+                mc_quad, small_rgb, skin_work, grad_norm, target_width, target_height, mc_res["source"]
             )
             if ev.get("valid"):
-                candidates.append((doc_scaled, ev))
+                candidates.append((mc_quad, ev))
+                if ev["edge_support"] >= 0.35 and ev["score"] >= 0.45 and ev["skin_overlap"] <= 0.25:
+                    fast_hit = True
+
+        # Hypothesis 0b: Oriented Hough-Line Orthogonal Quad (handles arbitrary tilt & broken contours)
+        hq_quad = detect_hough_orthogonal_quad(
+            np.asarray(img, dtype=np.uint8), target_width, target_height, human_mask=skin_work
+        )
+        if hq_quad is not None:
+            ev_hq = _evaluate_quad_intelligence(
+                hq_quad, small_rgb, skin_work, grad_norm, target_width, target_height, "hough_orthogonal"
+            )
+            if ev_hq.get("valid"):
+                candidates.append((hq_quad, ev_hq))
+                if ev_hq["edge_support"] >= 0.38 and ev_hq["score"] >= 0.48 and ev_hq["skin_overlap"] <= 0.25:
+                    fast_hit = True
     except Exception:
         pass
 
-    # Hypothesis 2: Multi-threshold Lab-Chroma + DINOv2 Saliency proposals
-    processor, model = get_dinov2()
-    fg_orig = _dinov2_fg_map(img, processor, model)
-    fg_flip = np.fliplr(_dinov2_fg_map(ImageOps.mirror(img), processor, model))
-    fg_dino = 0.5 * (fg_orig + fg_flip)
-    fused_score = _highres_color_saliency(img, fg_dino, work_w=work_w, work_h=work_h)
+    if not fast_hit:
+        # Hypothesis 1: DocAligner (FastViT-SA24 ONNX)
+        try:
+            aligner = get_docaligner()
+            bgr_full = cv2.cvtColor(np.asarray(img, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+            doc_pts = aligner(bgr_full)
+            if isinstance(doc_pts, np.ndarray) and doc_pts.shape == (4, 2):
+                iw, ih = img.size
+                doc_scaled = _order_quad_cw(doc_pts).copy()
+                doc_scaled[:, 0] = np.clip(doc_scaled[:, 0] * (target_width / float(max(1, iw))), 0, target_width)
+                doc_scaled[:, 1] = np.clip(doc_scaled[:, 1] * (target_height / float(max(1, ih))), 0, target_height)
+                ev = _evaluate_quad_intelligence(
+                    doc_scaled, small_rgb, skin_work, grad_norm, target_width, target_height, "docaligner"
+                )
+                if ev.get("valid"):
+                    candidates.append((doc_scaled, ev))
+        except Exception:
+            pass
 
-    # Propose both Otsu-LCC and tighter high-confidence percentile components
-    mask_otsu, _ = _largest_component_mask(fused_score)
-    cand_masks: list[tuple[str, np.ndarray]] = [("dinov2_saliency", mask_otsu)]
-    for pct in (72, 82):
-        th = float(np.percentile(fused_score, pct))
-        raw_m = ndi.binary_fill_holes(ndi.binary_closing(fused_score >= th, structure=np.ones((3, 3), dtype=bool)))
-        lbls, nfeat = ndi.label(raw_m)
-        if nfeat > 0:
-            sizes = np.bincount(lbls.ravel())
-            sizes[0] = 0
-            best_l = int(np.argmax(sizes))
-            cand_masks.append((f"chroma_saliency_p{pct}", lbls == best_l))
+    if not fast_hit:
+        # Hypothesis 2: Multi-threshold Lab-Chroma + DINOv2 Saliency proposals
+        processor, model = get_dinov2()
+        fg_orig = _dinov2_fg_map(img, processor, model)
+        fg_flip = np.fliplr(_dinov2_fg_map(ImageOps.mirror(img), processor, model))
+        fg_dino = 0.5 * (fg_orig + fg_flip)
+        fused_score = _highres_color_saliency(img, fg_dino, work_w=work_w, work_h=work_h)
 
-    for src_tag, m_cand in cand_masks:
-        if int(m_cand.sum()) >= 25:
-            q_cand = _mask_to_perspective_quad(m_cand, target_width, target_height)
+        fused_score[skin_work > 0.45] = 0.0
+        # Detect faces/heads via Haar cascade so DINOv2 never locks onto a webcam user's face instead of the board
+        face_cascade = get_face_cascade()
+        if face_cascade is not None:
+            try:
+                gray_work = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2GRAY)
+                faces = face_cascade.detectMultiScale(gray_work, scaleFactor=1.15, minNeighbors=4, minSize=(22, 22))
+                if len(faces) > 0:
+                    face_mask = np.zeros((work_h, work_w), dtype=bool)
+                    for (fx, fy, fw, fh) in faces:
+                        x0 = max(0, int(fx - 0.18 * fw))
+                        x1 = min(work_w, int(fx + 1.18 * fw))
+                        y0 = max(0, int(fy - 0.45 * fh))
+                        y1 = min(work_h, int(fy + 1.30 * fh))
+                        face_mask[y0:y1, x0:x1] = True
+                    fused_score[face_mask] = 0.0
+                    skin_work = np.maximum(skin_work, face_mask.astype(np.float32))
+            except Exception:
+                pass
+
+        # Propose top-3 largest connected components across Otsu and percentile thresholds
+        cand_masks: list[tuple[str, np.ndarray]] = []
+        mask_otsu, _ = _largest_component_mask(fused_score)
+        cand_masks.append(("dinov2_saliency", mask_otsu))
+        for pct in (70, 80):
+            th = float(np.percentile(fused_score, pct))
+            raw_m = ndi.binary_fill_holes(ndi.binary_closing(fused_score >= th, structure=np.ones((3, 3), dtype=bool)))
+            lbls, nfeat = ndi.label(raw_m)
+            if nfeat > 0:
+                sizes = np.bincount(lbls.ravel())
+                sizes[0] = 0
+                top_ids = np.argsort(sizes)[::-1][:3]
+                for rank, lid in enumerate(top_ids):
+                    if sizes[lid] >= 30:
+                        suffix = "" if rank == 0 else f"_c{rank}"
+                        cand_masks.append((f"chroma_saliency_p{pct}{suffix}", lbls == int(lid)))
+
+        for src_tag, m_cand in cand_masks:
+            if int(m_cand.sum()) >= 25:
+                q_cand = _mask_to_perspective_quad(m_cand, target_width, target_height)
+                ev = _evaluate_quad_intelligence(
+                    q_cand, small_rgb, skin_work, grad_norm, target_width, target_height, src_tag
+                )
+                if ev.get("valid"):
+                    candidates.append((q_cand, ev))
+
+        # Hypothesis 3: Adaptive Canny Contour Quad
+        canny_quad = _adaptive_canny_quad(small_rgb, skin_work, target_width, target_height)
+        if canny_quad is not None:
             ev = _evaluate_quad_intelligence(
-                q_cand, small_rgb, skin_work, grad_norm, target_width, target_height, src_tag
+                canny_quad, small_rgb, skin_work, grad_norm, target_width, target_height, "canny_contour"
             )
             if ev.get("valid"):
-                candidates.append((q_cand, ev))
+                candidates.append((canny_quad, ev))
 
-    # Hypothesis 3: Adaptive Canny Contour Quad
-    canny_quad = _adaptive_canny_quad(small_rgb, skin_work, target_width, target_height)
-    if canny_quad is not None:
-        ev = _evaluate_quad_intelligence(
-            canny_quad, small_rgb, skin_work, grad_norm, target_width, target_height, "canny_contour"
-        )
-        if ev.get("valid"):
-            candidates.append((canny_quad, ev))
+        # Hypothesis 4: BoardQuadNet-10K (PyTorch CNN trained on 10,000 synthetic board/phone+hand+desk scenes)
+        bqn = get_board_quad_net()
+        if bqn is not None:
+            try:
+                rgb64 = cv2.resize(np.asarray(img, dtype=np.uint8), (64, 64), interpolation=cv2.INTER_AREA)
+                g64 = cv2.cvtColor(rgb64, cv2.COLOR_RGB2GRAY).astype(np.float32)
+                gx64 = cv2.Sobel(g64, cv2.CV_32F, 1, 0, ksize=3)
+                gy64 = cv2.Sobel(g64, cv2.CV_32F, 0, 1, ksize=3)
+                mag64 = np.sqrt(gx64 * gx64 + gy64 * gy64)
+                mag64 = np.clip(mag64 / (float(mag64.max()) + 1e-5), 0.0, 1.0)
+                x4 = np.zeros((1, 4, 64, 64), dtype=np.float32)
+                x4[0, :3] = np.transpose(rgb64.astype(np.float32) / 255.0, (2, 0, 1))
+                x4[0, 3] = mag64
+                with torch.no_grad():
+                    pred8 = bqn(torch.from_numpy(x4)).squeeze(0).numpy()
+                q_net = _order_quad_cw(
+                    np.stack(
+                        [
+                            np.clip(pred8[0::2] * float(target_width), 0, target_width),
+                            np.clip(pred8[1::2] * float(target_height), 0, target_height),
+                        ],
+                        axis=1,
+                    ).astype(np.float32)
+                )
+                ev = _evaluate_quad_intelligence(
+                    q_net, small_rgb, skin_work, grad_norm, target_width, target_height, "board_quad_10k"
+                )
+                if ev.get("valid"):
+                    candidates.append((q_net, ev))
+            except Exception:
+                pass
 
     if not candidates:
         corners = [
@@ -606,38 +840,43 @@ async def segment_plate(
     edge_pct = int(round(best_ev["edge_support"] * 100))
     rejected = len(candidates) - 1
 
-    # Intelligent self-diagnostic lock gating
+    # Intelligent self-diagnostic lock gating (check too-close before perspective skew)
     guidance = "good"
     can_lock = True
-    if best_ev["skin_overlap"] >= 0.18:
+    if best_ev["skin_overlap"] >= 0.42:
         guidance = "hand-occlusion"
         can_lock = False
         reasoning = "Fingers/hand overlap board edges — hold by corners or set board flat."
-    elif best_ev["area_ratio"] < 0.14:
+    elif best_ev["area_ratio"] < 0.05:
         guidance = "too-far"
         can_lock = False
         reasoning = f"Board fills {area_pct}% of frame — move closer so corners lock accurately."
-    elif best_ev["area_ratio"] > 0.78 or best_ev["edge_touches"] >= 3:
+    elif best_ev["area_ratio"] > 0.72 or best_ev["edge_touches"] >= 3 or (best_ev["edge_touches"] >= 2 and best_ev["area_ratio"] > 0.60):
         guidance = "too-close"
         can_lock = False
         reasoning = f"Board fills {area_pct}% or touches frame edge — pull back so all 4 corners fit."
-    elif best_ev["skew_pct"] >= 0.22:
+    elif best_ev["skew_pct"] >= 0.42:
         guidance = "tilted"
         can_lock = False
-        reasoning = f"Perspective skew {int(round(best_ev['skew_pct']*100))}% — hold phone parallel to board."
-    elif best_ev["score"] < 0.36:
+        reasoning = f"Extreme perspective skew ({int(round(best_ev['skew_pct']*100))}%) — hold phone flatter above board."
+    elif best_ev["edge_support"] < 0.32 or best_ev["contrast_score"] < 0.18 or best_ev["score"] < 0.38:
         guidance = "low-contrast"
         can_lock = False
-        reasoning = f"Weak boundary support ({edge_pct}%) — improve lighting or background contrast."
+        reasoning = f"No workpiece detected ({edge_pct}% edge, {int(round(best_ev['contrast_score']*100))}% contrast) — place board in frame."
     else:
         src_name = {
+            "makeacopy_docquad_corners": "MakeACopy DocQuadNet-256 + EdgeSnap",
+            "makeacopy_docquad_mask": "MakeACopy DocQuadNet-256 Mask + EdgeSnap",
+            "hough_orthogonal": "Hough-Orthogonal + EdgeSnap (Human-Filtered)",
             "docaligner": "DocAligner FastViT-SA24",
             "dinov2_saliency": "DINOv2 + Lab Chroma Saliency",
             "chroma_saliency_p72": "Lab Chroma + DINOv2 (Tight)",
             "chroma_saliency_p82": "Lab Chroma + DINOv2 (Precision)",
             "canny_contour": "Adaptive Canny Contour",
+            "board_quad_10k": "BoardQuadNet-10K (PyTorch)",
         }.get(best_ev["source"], best_ev["source"])
-        reasoning = f"{src_name} selected ({edge_pct}% edge support, {area_pct}% frame, {rejected} alt rejected)."
+        tilt_note = ", perspective rectified" if best_ev["skew_pct"] >= 0.12 else ""
+        reasoning = f"{src_name} selected ({edge_pct}% edge support, {area_pct}% frame{tilt_note}, {rejected} alt rejected)."
 
     confidence = min(98, max(45, int(round(48 + best_ev["score"] * 58))))
     corners = [
@@ -780,4 +1019,226 @@ def pinn_modal(req: ModalRequest):
         "mean_displacement": round(mean_disp, 4),
         "max_displacement": round(max_disp, 4),
         "grid": abs_w.cpu().tolist(),
+    }
+
+
+class EigensolveRequest(BaseModel):
+    a_mm: float = 68.6
+    b_mm: float = 53.4
+    thickness_mm: float = 1.6
+    youngs_modulus_gpa: float = 24.0
+    density_kg_m3: float = 1850.0
+    poisson_ratio: float = 0.12
+    added_mass_ratio: float = 0.0
+    n_basis: int = 8
+    num_modes: int = 6
+
+
+def solve_plate_modes_rayleigh_ritz(
+    a_m: float,
+    b_m: float,
+    h_m: float,
+    e_pa: float,
+    rho: float,
+    nu: float,
+    added_mass_ratio: float = 0.0,
+    n_basis: int = 8,
+    num_modes: int = 6,
+) -> dict:
+    """
+    Exact 2D Kirchhoff-Love Free-Free (FFFF) Rayleigh-Ritz eigensolver using
+    orthonormal Legendre polynomial basis + Gauss-Legendre quadrature.
+    Satisfies natural free-edge moment/shear conditions without heuristic scaling.
+    """
+    from numpy.polynomial import legendre as leg
+    from scipy.linalg import eigh
+
+    n_b = max(5, min(10, int(n_basis)))
+    xi, wq = leg.leggauss(max(16, 2 * n_b + 2))
+
+    # Build orthonormal Legendre basis and 1st/2nd derivatives at quadrature nodes
+    phi0 = np.zeros((len(xi), n_b), dtype=np.float64)
+    phi1 = np.zeros((len(xi), n_b), dtype=np.float64)
+    phi2 = np.zeros((len(xi), n_b), dtype=np.float64)
+    for i in range(n_b):
+        c = np.zeros(i + 1)
+        c[i] = math.sqrt((2 * i + 1) / 2.0)
+        phi0[:, i] = leg.legval(xi, c)
+        c1 = leg.legder(c, m=1)
+        c2 = leg.legder(c, m=2)
+        phi1[:, i] = leg.legval(xi, c1)
+        phi2[:, i] = leg.legval(xi, c2)
+
+    I0 = np.eye(n_b, dtype=np.float64)
+    S2 = (phi2.T * wq) @ phi2
+    C20 = (phi2.T * wq) @ phi0
+    S1 = (phi1.T * wq) @ phi1
+
+    ax = 2.0 / max(1e-5, a_m)
+    by = 2.0 / max(1e-5, b_m)
+    K_dimless = (
+        (ax ** 4) * np.kron(S2, I0)
+        + (by ** 4) * np.kron(I0, S2)
+        + nu * (ax ** 2) * (by ** 2) * (np.kron(C20, C20.T) + np.kron(C20.T, C20))
+        + 2.0 * (1.0 - nu) * (ax ** 2) * (by ** 2) * np.kron(S1, S1)
+    )
+
+    D = (e_pa * (h_m ** 3)) / (12.0 * (1.0 - nu * nu))
+    rho_eff = rho * (1.0 + max(0.0, added_mass_ratio))
+    # Mass matrix is (rho_eff * h_m * ab/4) * I, stiffness is (D * ab/4) * K_dimless
+    omega_sq = eigh((D / (rho_eff * h_m)) * K_dimless, eigvals_only=True)
+    # Skip 3 rigid-body zero modes (heave, roll, pitch)
+    elastic_sq = [float(v) for v in omega_sq if v > 1e-3][:num_modes]
+    freqs = [round(math.sqrt(v) / (2.0 * math.pi), 2) for v in elastic_sq]
+    lambdas = [
+        round(math.sqrt(v) * (a_m ** 2) * math.sqrt((rho_eff * h_m) / D), 3)
+        for v in elastic_sq
+    ]
+    return {
+        "solver": "Rayleigh-Ritz Orthonormal Legendre FFFF",
+        "flexural_rigidity_nm": round(D, 4),
+        "freqs_hz": freqs,
+        "leissa_lambda2": lambdas,
+    }
+
+
+@app.post("/api/physics/solve-modes")
+def solve_modes(req: EigensolveRequest):
+    """Exact Kirchhoff-Love Free-Free (FFFF) Rayleigh-Ritz modal eigensolver."""
+    return solve_plate_modes_rayleigh_ritz(
+        a_m=req.a_mm * 1e-3,
+        b_m=req.b_mm * 1e-3,
+        h_m=req.thickness_mm * 1e-3,
+        e_pa=req.youngs_modulus_gpa * 1e9,
+        rho=req.density_kg_m3,
+        nu=req.poisson_ratio,
+        added_mass_ratio=req.added_mass_ratio,
+        n_basis=req.n_basis,
+        num_modes=req.num_modes,
+    )
+
+
+_harsh_ndt_bundle = None
+
+
+def get_harsh_ndt():
+    global _harsh_ndt_bundle
+    if _harsh_ndt_bundle is None:
+        import os
+        from train_harsh_models import HarshNDTFusionNet
+
+        ckpt_path = os.path.join(os.path.dirname(__file__), "models", "harsh_ndt_net.pt")
+        if not os.path.exists(ckpt_path):
+            return None
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        net = HarshNDTFusionNet(in_features=10, num_classes=4)
+        net.load_state_dict(ckpt["state_dict"])
+        net.eval()
+        _harsh_ndt_bundle = (
+            net,
+            np.array(ckpt["mean"], dtype=np.float32),
+            np.array(ckpt["std"], dtype=np.float32),
+            ckpt["classes"],
+            float(ckpt.get("harsh_snr_acc", 0.99)),
+        )
+    return _harsh_ndt_bundle
+
+
+class HarshDiagnoseRequest(BaseModel):
+    freq_ratio: float = 1.0
+    q_ratio: float = 1.0
+    snr_db: float = 20.0
+    ambient_db: float = -55.0
+    edge_asym: float = 0.02
+    temp_c: float = 25.0
+    mass_ratio: float = 0.0
+    thickness_mm: float = 1.6
+    damping_shift: float = 0.0
+
+
+@app.post("/api/ai/harsh-diagnose")
+def harsh_diagnose(req: HarshDiagnoseRequest):
+    """Multimodal Harsh-Environment NDT Classifier (trained on 32,000 samples)."""
+    bundle = get_harsh_ndt()
+    if bundle is None:
+        return {"error": "HarshNDTFusionNet weights not found"}
+    net, mean, std, classes, harsh_acc = bundle
+    stiffness_delta = (req.freq_ratio ** 2) - 1.0
+    x = np.array(
+        [
+            req.freq_ratio,
+            req.q_ratio,
+            req.snr_db / 35.0,
+            (req.ambient_db + 80.0) / 60.0,
+            req.edge_asym,
+            (req.temp_c - 25.0) / 60.0,
+            req.mass_ratio,
+            req.thickness_mm / 5.0,
+            stiffness_delta,
+            req.damping_shift,
+        ],
+        dtype=np.float32,
+    )
+    xn = (x - mean) / np.maximum(std, 1e-5)
+    with torch.inference_mode():
+        logits, sev = net(torch.from_numpy(xn).unsqueeze(0))
+        probs = torch.softmax(logits, dim=-1).squeeze(0).numpy()
+        idx = int(np.argmax(probs))
+    return {
+        "model": "HarshNDTFusionNet-32k",
+        "label": classes[idx],
+        "confidence": round(float(probs[idx]) * 100.0, 1),
+        "severity": round(float(sev.item()), 3),
+        "harsh_snr_acc": round(harsh_acc * 100.0, 1),
+        "probabilities": {c: round(float(p), 4) for c, p in zip(classes, probs)},
+    }
+
+
+_material_vision_bundle = None
+
+
+def get_material_vision():
+    global _material_vision_bundle
+    if _material_vision_bundle is None:
+        import os
+        from train_novel_models import MaterialVisionNet
+
+        ckpt_path = os.path.join(os.path.dirname(__file__), "models", "material_vision_net.pt")
+        if not os.path.exists(ckpt_path):
+            return None
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        net = MaterialVisionNet(in_features=12, num_classes=4)
+        net.load_state_dict(ckpt["state_dict"])
+        net.eval()
+        _material_vision_bundle = (
+            net,
+            np.array(ckpt["mean"], dtype=np.float32),
+            np.array(ckpt["std"], dtype=np.float32),
+            ckpt["classes"],
+        )
+    return _material_vision_bundle
+
+
+class MaterialClassifyRequest(BaseModel):
+    features: List[float]
+
+
+@app.post("/api/ai/classify-material")
+def classify_material_vision(req: MaterialClassifyRequest):
+    """32k-trained Photometric + Texture Material Classifier (PCB vs Phone/Polymer/Metal)."""
+    bundle = get_material_vision()
+    if bundle is None or len(req.features) != 12:
+        return {"error": "MaterialVisionNet unavailable or invalid feature vector"}
+    net, mean, std, classes = bundle
+    x = np.array(req.features, dtype=np.float32)
+    xn = (x - mean) / np.maximum(std, 1e-5)
+    with torch.inference_mode():
+        logits = net(torch.from_numpy(xn).unsqueeze(0))
+        probs = torch.softmax(logits, dim=-1).squeeze(0).numpy()
+        idx = int(np.argmax(probs))
+    return {
+        "model": "MaterialVisionNet-32k",
+        "materialId": classes[idx],
+        "confidence": round(float(probs[idx]) * 100.0, 1),
+        "probabilities": {c: round(float(p), 4) for c, p in zip(classes, probs)},
     }

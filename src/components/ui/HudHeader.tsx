@@ -20,6 +20,9 @@ import { VoiceToggle } from "@/components/ui/VoiceToggle";
 import { HarmonixLogo, triggerHarmonixSplash } from "@/components/ui/HarmonixLogo";
 import { Button } from "@astryxdesign/core/Button";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
+import { StepPlacementCoach } from "@/components/guide/TestGuide";
+import { getUiCopy } from "@/utils/i18n";
+import { usePathname } from "next/navigation";
 
 interface HudHeaderProps {
   title: string;
@@ -32,16 +35,16 @@ interface HudHeaderProps {
 
 /** Plain-English titles + crisp Lucide icons for every screen (no emojis). */
 const FRIENDLY: Record<number, { Icon: React.ElementType; title: string; tip: string }> = {
-  1: { Icon: Sliders, title: "Get Ready", tip: "Allow camera & mic. We check everything for you." },
-  2: { Icon: ScanLine, title: "Scan Your Board", tip: "Point at your board — AI finds the edges by itself." },
-  3: { Icon: Layers, title: "Pick Material", tip: "AI guesses the material from your scan. Confirm or change." },
-  4: { Icon: Eye, title: "Live AR View", tip: "See invisible vibrations on your real board." },
-  5: { Icon: Activity, title: "Find Its Note", tip: "Tap the board. AI listens and finds its natural pitch." },
-  6: { Icon: Grid3X3, title: "Vibration Shapes", tip: "AI picked the best pattern for your board." },
-  7: { Icon: ShieldCheck, title: "Part Safety", tip: "Green = safe, Red = may crack. AI protects parts for you." },
-  8: { Icon: Flame, title: "Stress Map", tip: "Hot colors show where the board may break." },
-  9: { Icon: Stethoscope, title: "Health Check", tip: "Compare against a healthy board for hidden damage." },
-  10: { Icon: FileText, title: "Your Report", tip: "Download or share your results." },
+  1: { Icon: Sliders, title: "Sensor Ready", tip: "Camera & AI check" },
+  2: { Icon: ScanLine, title: "Board Scan", tip: "Auto-lock edges" },
+  3: { Icon: Layers, title: "Material Check", tip: "AI material match" },
+  4: { Icon: Eye, title: "Live AR View", tip: "Surface overlay" },
+  5: { Icon: Activity, title: "Vibration Check", tip: "Support & load" },
+  6: { Icon: Grid3X3, title: "Wave Shapes", tip: "Auto-selected" },
+  7: { Icon: ShieldCheck, title: "Part Safety", tip: "Safe placement" },
+  8: { Icon: Flame, title: "Stress Map", tip: "Peak load" },
+  9: { Icon: Stethoscope, title: "Health Check", tip: "AI damage scan" },
+  10: { Icon: FileText, title: "Final Report", tip: "Save & share" },
 };
 
 function parseStep(step?: string): number | null {
@@ -61,9 +64,11 @@ export const HudHeader: React.FC<HudHeaderProps> = ({
   rightAction,
 }) => {
   const router = useRouter();
+  const pathname = usePathname();
   const stepNum = parseStep(step);
   const friendly = stepNum ? FRIENDLY[stepNum] : null;
   const HeaderIcon = friendly?.Icon;
+  const localized = getUiCopy().steps[pathname];
 
   const handleBack = () => {
     if (onBack) onBack();
@@ -71,14 +76,15 @@ export const HudHeader: React.FC<HudHeaderProps> = ({
     else router.back();
   };
 
-  const shownTitle = friendly ? friendly.title : title;
-  const shownTip = friendly ? friendly.tip : subtitle;
+  const shownTitle = localized?.title ?? (friendly ? friendly.title : title);
+  const shownTip = localized?.tip ?? (friendly ? friendly.tip : subtitle);
 
   return (
-    <header className="w-full sticky top-0 z-50 bg-white/95 dark:bg-[#0D191C]/95 backdrop-blur-md border-b border-slate-200 dark:border-[#294044] px-3 sm:px-4 pt-2.5 pb-2.5 transition-colors duration-200">
+    <>
+    <header className="w-full sticky top-0 z-50 bg-white dark:bg-[#0D191C] border-b border-slate-200 dark:border-[#294044] px-3 sm:px-4 pt-2.5 pb-2.5 transition-colors duration-200">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0 flex-1">
-          {(backHref || onBack) && (
+          {!stepNum && (backHref || onBack) && (
             <Button
               variant="secondary"
               size="sm"
@@ -86,7 +92,7 @@ export const HudHeader: React.FC<HudHeaderProps> = ({
               label="Back"
               icon={<ArrowLeft className="w-4 h-4" />}
               onClick={handleBack}
-              className="w-8 h-8 shrink-0 rounded-full bg-slate-100 dark:bg-[#15282C] border border-slate-200 dark:border-[#294044] text-slate-600 dark:text-[#8C999A]"
+              className="w-10 h-10 shrink-0 rounded-full bg-slate-100 dark:bg-[#15282C] border border-slate-200 dark:border-[#294044] text-slate-600 dark:text-[#8C999A]"
             />
           )}
 
@@ -117,6 +123,16 @@ export const HudHeader: React.FC<HudHeaderProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {stepNum && (
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent("harmonix:open-3d-guide"))}
+              title="Open 3D Placement Guide"
+              className="h-10 px-2.5 rounded-full bg-sky-50 dark:bg-[#1C332E] border border-sky-200 dark:border-[#0EB29A]/40 text-sky-700 dark:text-[#0EB29A] text-xs font-bold"
+            >
+              3D
+            </button>
+          )}
           <VoiceToggle />
           <ThemeToggle />
           {rightAction}
@@ -139,5 +155,7 @@ export const HudHeader: React.FC<HudHeaderProps> = ({
         </div>
       )}
     </header>
+    {stepNum && <StepPlacementCoach />}
+    </>
   );
 };

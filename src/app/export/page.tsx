@@ -7,6 +7,7 @@ import {
   FileText,
   FileJson,
   Download,
+  Share2,
   CloudUpload,
   RotateCcw,
   CheckCircle2,
@@ -35,9 +36,11 @@ import {
   getStoredPlateGeometry,
   getStoredStandoffs,
   getStoredThickness,
+  hasStoredScan,
   DEFAULT_MATERIAL,
   MaterialData,
 } from "@/utils/physics";
+import { getUiCopy } from "@/utils/i18n";
 
 interface Point2D {
   x: number;
@@ -75,7 +78,7 @@ export default function ExportReportPage() {
   const [measuredFreq, setMeasuredFreq] = useState<number>(740);
   const [freqSource, setFreqSource] = useState<"measured" | "theoretical">("theoretical");
   const [qFactor, setQFactor] = useState<number>(65);
-  const [astClass, setAstClass] = useState<string>("Kirchhoff-Love Theoretical Eigenmode");
+  const [astClass, setAstClass] = useState<string>("Standard Vibration Model");
   const [safetyScore, setSafetyScore] = useState<number>(88);
   const [defectDetected, setDefectDetected] = useState<boolean>(false);
   const [peakStressMpa, setPeakStressMpa] = useState<number>(42.5);
@@ -133,8 +136,8 @@ export default function ExportReportPage() {
       const savedBase = Number(localStorage.getItem("harmonix_peak_freq"));
       if (Number.isFinite(savedBase) && savedBase > 50) bHz = savedBase;
 
-      fSource =
-        localStorage.getItem("harmonix_freq_source") === "measured" ? "measured" : "theoretical";
+      const storedSource = localStorage.getItem("harmonix_freq_source");
+      fSource = storedSource === "measured" ? "measured" : "theoretical";
       const meas = Number(localStorage.getItem("harmonix_measured_freq"));
       mHz = fSource === "measured" && Number.isFinite(meas) && meas > 50 ? meas : bHz;
 
@@ -151,7 +154,7 @@ export default function ExportReportPage() {
         storedAst ||
           (fSource === "measured"
             ? "Empirical Tap Impulse"
-            : "Kirchhoff-Love Theoretical Eigenmode")
+            : "Standard Vibration Model")
       );
 
       const def = localStorage.getItem("harmonix_defect_detected");
@@ -343,14 +346,14 @@ export default function ExportReportPage() {
 <body>
 <header>
   <div>
-    <div class="meta">HARMONIX-AR // ISO &amp; NDT MODAL INSPECTION CERTIFICATE</div>
+    <div class="meta">HARMONIX-AR // BOARD INSPECTION CERTIFICATE</div>
     <h1>${esc(projectName)}</h1>
     <div class="meta">Certificate ID: <strong>${esc(certId)}</strong> &middot; Inspector: <strong>${esc(inspectorName)}</strong> &middot; ${esc(generatedAt)}</div>
   </div>
   <div style="text-align:right">
-    <div class="badge">${defectDetected ? "NON-CONFORMANT (ANOMALY FLAGGED)" : "CONFORMANT (PASS)"}</div>
+    <div class="badge">${defectDetected ? "NEEDS CHECK" : "PASS"}</div>
     <div class="meta" style="margin-top:6px;">Verification: <strong>${
-      freqSource === "measured" ? "EMPIRICAL MIC + CV VERIFIED" : "THEORETICAL FEA MODEL"
+      freqSource === "measured" ? "MIC + CAMERA VERIFIED" : "SIMULATED MODEL"
     }</strong></div>
   </div>
 </header>
@@ -387,7 +390,7 @@ export default function ExportReportPage() {
 </section>
 
 <section>
-  <h2>3. Acoustic Modal &amp; Damping Telemetry</h2>
+  <h2>3. Sound &amp; Damping Telemetry</h2>
   <div class="grid">
     <div class="kv"><span>Baseline f0</span><strong>${baselineHz} Hz</strong></div>
     <div class="kv"><span>Measured f_meas</span><strong>${measuredFreq} Hz</strong></div>
@@ -399,29 +402,29 @@ export default function ExportReportPage() {
 </section>
 
 <section>
-  <h2>4. Eigenmode Spectrum &amp; Chladni Nodal Map (${esc(activeMode.indices)})</h2>
+  <h2>4. Vibration Patterns &amp; Calm Map (${esc(activeMode.indices)})</h2>
   <div class="visuals">
     <table style="flex:1">
-      <thead><tr><th>Mode</th><th>Pattern</th><th>Eigenfrequency</th><th>Damping Q</th></tr></thead>
+      <thead><tr><th>Mode</th><th>Pattern</th><th>Pitch</th><th>Stability</th></tr></thead>
       <tbody>${modeRows}</tbody>
     </table>
-    ${nodalDataUrl ? `<img src="${nodalDataUrl}" alt="Chladni Nodal Contours" style="width:140px;height:140px;border-radius:8px;border:1px solid #cbd5e1;" />` : ""}
+    ${nodalDataUrl ? `<img src="${nodalDataUrl}" alt="Calm Line Map" style="width:140px;height:140px;border-radius:8px;border:1px solid #cbd5e1;" />` : ""}
   </div>
 </section>
 
 <section>
-  <h2>5. Von Mises Stress &amp; NDT Health Audit</h2>
+  <h2>5. Load &amp; Health Summary</h2>
   <div class="grid">
-    <div class="kv"><span>Peak von Mises Stress</span><strong>${peakStressMpa} MPa</strong></div>
+    <div class="kv"><span>Peak Load</span><strong>${peakStressMpa} MPa</strong></div>
     <div class="kv"><span>Safety Factor</span><strong>${safetyFactorText}x</strong></div>
     <div class="kv"><span>Stiffness Perturbation</span><strong>${stiffnessDeltaPct}%</strong></div>
-    <div class="kv"><span>Equivalent Void Radius</span><strong>${voidRadiusMm.toFixed(1)} mm</strong></div>
+    <div class="kv"><span>Estimated Weak Spot Radius</span><strong>${voidRadiusMm.toFixed(1)} mm</strong></div>
     <div class="kv"><span>Safety Score</span><strong>${safetyScore} / 100</strong></div>
   </div>
 </section>
 
 <footer>
-  Generated by HARMONIX-AR Acoustic &amp; Kirchhoff-Love Plate Modal Inspection Engine.
+  Generated by HARMONIX-AR Vibration &amp; Surface Inspection Engine.
 </footer>
 </body>
 </html>`;
@@ -437,7 +440,7 @@ export default function ExportReportPage() {
       generatedAt,
       projectName,
       inspectorName,
-      verificationSource: freqSource === "measured" ? "EMPIRICAL MIC + CV VERIFIED" : "THEORETICAL FEA MODEL",
+      verificationSource: freqSource === "measured" ? "MIC + CAMERA VERIFIED" : "SIMULATED MODEL",
       metrology: {
         lengthMm,
         widthMm,
@@ -540,13 +543,13 @@ export default function ExportReportPage() {
     <div className="min-h-screen bg-slate-50 dark:bg-[#0D191C] flex flex-col print:bg-white print:text-black transition-colors duration-200">
       <div className="print:hidden">
         <HudHeader
-          title="INSPECTION REPORT"
-          step="SCREEN 10 // 10"
-          subtitle="ISO Modal Audit Certificate & CAD Exports"
+          title={getUiCopy().common.cards.reportTitle}
+          step="PHASE 3 // REPORT"
+          subtitle="Inspection Summary & CAD Exports"
           backHref="/defects"
           rightAction={
             <HudBadge variant={defectDetected ? "danger" : "safe"}>
-              {defectDetected ? "DEFECT LOGGED" : "PASS"}
+              {defectDetected ? getUiCopy().common.cards.needsCheck : getUiCopy().common.cards.pass}
             </HudBadge>
           }
         />
@@ -567,18 +570,18 @@ export default function ExportReportPage() {
             <div>
               <div className="text-[10px] font-mono tracking-widest uppercase text-white/85">
                 {freqSource === "measured"
-                  ? "EMPIRICAL MIC + CV VERIFIED"
-                  : "THEORETICAL FEA MODEL"}
+                  ? "MIC + CAMERA VERIFIED"
+                  : "SIMULATED MODEL"}
               </div>
               <h2 className="text-lg font-extrabold leading-tight mt-0.5">
                 {!defectDetected && safetyScore >= 70
-                  ? "Structural & Modal Integrity Verified"
+                  ? "Board Health Verified"
                   : defectDetected
-                  ? "Frequency Shift Anomaly Logged"
-                  : "Advisory: Elevated Modal Stress Detected"}
+                  ? "Pitch Shift Detected"
+                  : "Advisory: Elevated Vibration Load"}
               </h2>
               <p className="text-xs text-white/90 mt-1 font-medium">
-                {material.name} · {thicknessMm} mm · {measuredFreq} Hz · Safety Score{" "}
+                {material.name} · {thicknessMm} mm · {measuredFreq} Hz · {getUiCopy().common.cards.safetyScore}{" "}
                 {safetyScore}/100
               </p>
             </div>
@@ -610,9 +613,14 @@ export default function ExportReportPage() {
                   : "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-[#1C332E] dark:text-[#4ADE80] dark:border-[#4ADE80]/40"
               }`}
             >
-              {defectDetected ? "NON-CONFORMANT" : "CONFORMANT"}
+              {defectDetected ? "NEEDS CHECK" : "PASS"}
             </span>
           </div>
+          {!hasStoredScan() && (
+            <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-700/40 text-xs font-medium text-amber-800 dark:text-amber-200">
+              {getUiCopy().common.sampleNotice}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
             <div>
@@ -743,7 +751,7 @@ export default function ExportReportPage() {
         <ChamferedCard className="p-4 space-y-2.5">
           <div className="flex items-center gap-1.5 text-xs font-mono font-bold text-sky-700 dark:text-[#0EB29A] uppercase">
             <Activity className="w-4 h-4" />
-            <span>3. Acoustic Modal &amp; Damping Telemetry</span>
+            <span>3. Sound &amp; Damping Telemetry</span>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] font-mono">
             <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23]">
@@ -786,7 +794,7 @@ export default function ExportReportPage() {
         {/* Section 4: Eigenmode Spectrum & Chladni Nodal Contour */}
         <ChamferedCard className="p-4 space-y-2.5">
           <div className="flex items-center justify-between text-xs font-mono font-bold text-sky-700 dark:text-[#0EB29A] uppercase">
-            <span>4. Eigenmode Spectrum &amp; Nodal Map</span>
+            <span>4. Vibration Patterns &amp; Calm Map</span>
             <span>MODE {activeMode.indices}</span>
           </div>
           <div className="flex flex-col sm:flex-row gap-3 items-center">
@@ -833,11 +841,11 @@ export default function ExportReportPage() {
         <ChamferedCard className="p-4 space-y-2.5">
           <div className="flex items-center gap-1.5 text-xs font-mono font-bold text-sky-700 dark:text-[#0EB29A] uppercase">
             <ShieldCheck className="w-4 h-4" />
-            <span>5. Von Mises Stress &amp; NDT Health Audit</span>
+            <span>5. Load &amp; Health Summary</span>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] font-mono">
             <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23]">
-              <span className="text-[9px] text-slate-500 block">PEAK VON MISES σ_vm</span>
+              <span className="text-[9px] text-slate-500 block">PEAK LOAD</span>
               <span className="font-bold text-slate-900 dark:text-[#F5FDFF]">
                 {peakStressMpa} MPa
               </span>
@@ -855,7 +863,7 @@ export default function ExportReportPage() {
               </span>
             </div>
             <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23]">
-              <span className="text-[9px] text-slate-500 block">EQUIV. VOID RADIUS</span>
+              <span className="text-[9px] text-slate-500 block">EST. WEAK SPOT RADIUS</span>
               <span className="font-bold text-slate-900 dark:text-[#F5FDFF]">
                 {voidRadiusMm.toFixed(1)} mm
               </span>
@@ -878,6 +886,24 @@ export default function ExportReportPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <HudButton
               variant="primary"
+              size="lg"
+              fullWidth
+              onClick={async () => {
+                const summary = `HARMONIX-AR Audit ${certId}: ${material.name} (${lengthMm}x${widthMm}x${thicknessMm}mm), Mode ${activeMode.indices} ${baselineHz}Hz, Safety ${safetyScore}/100, Peak Stress ${peakStressMpa} MPa.`;
+                if (typeof navigator !== "undefined" && navigator.share) {
+                  await navigator.share({ title: `HARMONIX-AR ${certId}`, text: summary }).catch(() => {});
+                } else {
+                  handleExportHtmlReport();
+                }
+              }}
+              className="flex items-center justify-center gap-2 sm:col-span-2"
+            >
+              <Share2 className="w-4 h-4" />
+              <span>ONE-TAP SHARE REPORT</span>
+            </HudButton>
+
+            <HudButton
+              variant="secondary"
               size="lg"
               fullWidth
               onClick={handleExportHtmlReport}

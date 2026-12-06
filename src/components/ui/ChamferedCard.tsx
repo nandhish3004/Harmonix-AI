@@ -40,9 +40,7 @@ export const ChamferedCard: React.FC<ChamferedCardProps> = ({
       "bg-slate-50 border-slate-200 text-slate-600 dark:bg-[#101F23] dark:border-[#233A3D] dark:text-[#8C999A]",
   };
 
-  const chamferClass = cornerChamfer
-    ? "clip-chamfer border"
-    : "rounded-3xl border";
+  const chamferClass = "rounded-2xl border";
 
   const {
     title: _title,

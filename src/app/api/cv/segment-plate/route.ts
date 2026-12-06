@@ -8,7 +8,7 @@ export async function POST(request: Request) {
   try {
     const form = await request.formData();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
+    const timer = setTimeout(() => controller.abort(), 8000);
     const res = await fetch(`${BACKEND_URL}/api/cv/segment-plate`, {
       method: "POST",
       body: form,

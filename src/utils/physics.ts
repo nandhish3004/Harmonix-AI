@@ -187,9 +187,20 @@ export function computePlateDimensionsMeters(
   return { a, b, areaM2: safeAreaM2 };
 }
 
+export type BoundaryCondition = "ffff" | "ssss" | "cccc" | "cfff";
+
+// Heuristic offline scaling approximations for browser responsiveness;
+// use the backend Rayleigh-Ritz solver (/api/physics/solve-modes) for validated FFFF eigenvalues.
+export const BOUNDARY_FACTORS: Record<BoundaryCondition, { label: string; scale: number; desc: string }> = {
+  ffff: { label: "Free / Foam Rest (FFFF)", scale: 0.68, desc: "Unclamped board resting freely" },
+  ssss: { label: "Corner Standoffs (SSSS)", scale: 1.0, desc: "Simply supported on mounting pins" },
+  cccc: { label: "Edge Clamped (CCCC)", scale: 1.82, desc: "Rigidly bolted perimeter frame" },
+  cfff: { label: "Cantilever (CFFF)", scale: 0.36, desc: "Fixed along one edge only" },
+};
+
 /**
- * Kirchhoff-Love Thin Plate Eigenfrequency dispersion relation:
- * f_{m,n} = (pi / 2) * sqrt(D / (rho * h)) * ((m/a)^2 + (n/b)^2) * sqrt(1 + 0.14 * standoffs)
+ * Kirchhoff-Love / Leissa Thin Plate Eigenfrequency dispersion relation:
+ * f_{m,n} = (pi / 2) * scale_BC * sqrt(D / (rho * h * (1 + mu_mass))) * ((m/a)^2 + (n/b)^2) * sqrt(1 + 0.14 * standoffs)
  */
 export function computeEigenfrequencyHz(
   m: number,
@@ -198,7 +209,9 @@ export function computeEigenfrequencyHz(
   thicknessMm: number,
   areaMm2: number = 14250,
   aspectRatio: number = 1.2,
-  standoffCount: number = 0
+  standoffCount: number = 0,
+  boundary: BoundaryCondition = "ssss",
+  addedMassRatio: number = 0
 ): number {
   const D = computeFlexuralRigidity(
     material.youngsModulusGpa,
@@ -210,8 +223,11 @@ export function computeEigenfrequencyHz(
   const { a, b } = computePlateDimensionsMeters(areaMm2, aspectRatio);
 
   const waveNumberSq = Math.pow(m / a, 2) + Math.pow(n / b, 2);
+  const bcScale = BOUNDARY_FACTORS[boundary]?.scale ?? 1.0;
+  const massFactor = 1 / Math.sqrt(1 + Math.max(0, addedMassRatio));
   const stiffeningFactor = Math.sqrt(1 + 0.14 * Math.max(0, standoffCount));
-  const rawFreq = (Math.PI / 2) * Math.sqrt(D / (rho * h)) * waveNumberSq * stiffeningFactor;
+  const rawFreq =
+    (Math.PI / 2) * bcScale * massFactor * Math.sqrt(D / (rho * h)) * waveNumberSq * stiffeningFactor;
 
   return Math.round(Math.max(80, Math.min(40000, rawFreq)));
 }
@@ -224,7 +240,9 @@ export function computeAllModes(
   thicknessMm: number,
   areaMm2: number = 14250,
   aspectRatio: number = 1.2,
-  standoffCount: number = 0
+  standoffCount: number = 0,
+  boundary: BoundaryCondition = getStoredBoundaryCondition(),
+  addedMassRatio: number = getStoredMassRatio()
 ): ComputedHarmonicMode[] {
   const eta =
     material.lossFactorEta ?? MATERIAL_CONSTANTS[material.id]?.lossFactorEta ?? 0.015;
@@ -237,7 +255,9 @@ export function computeAllModes(
       thicknessMm,
       areaMm2,
       aspectRatio,
-      standoffCount
+      standoffCount,
+      boundary,
+      addedMassRatio
     );
     const qFactor = Math.max(
       12,
@@ -606,6 +626,69 @@ export function getStoredStandoffs(): { id?: string; x: number; y: number }[] {
     // ignore
   }
   return [];
+}
+
+export function getStoredBoundaryCondition(): BoundaryCondition {
+  if (typeof window === "undefined") return "ssss";
+  const v = localStorage.getItem("harmonix_boundary_condition");
+  if (v === "ffff" || v === "ssss" || v === "cccc" || v === "cfff") return v;
+  return "ssss";
+}
+
+export function getStoredMassRatio(): number {
+  if (typeof window === "undefined") return 0;
+  const v = Number(localStorage.getItem("harmonix_mass_ratio"));
+  if (Number.isFinite(v) && v >= 0 && v <= 2) return v;
+  return 0;
+}
+
+export function hasStoredScan(): boolean {
+  if (typeof window === "undefined") return true;
+  return Boolean(
+    localStorage.getItem("harmonix_boundary") || localStorage.getItem("harmonix_plate_area")
+  );
+}
+
+/**
+ * Inverse Optimization: Finds optimal standoff coordinates (normalized 0..1)
+ * that minimize peak von Mises bending stress across the plate for a given mode.
+ */
+export function findOptimalStandoffs(
+  m: number,
+  n: number,
+  material: MaterialData,
+  thicknessMm: number,
+  areaMm2: number,
+  aspectRatio: number,
+  count: number = 4
+): { nx: number; ny: number }[] {
+  const candidates: { nx: number; ny: number }[] = [
+    { nx: 0.22, ny: 0.22 },
+    { nx: 0.78, ny: 0.22 },
+    { nx: 0.78, ny: 0.78 },
+    { nx: 0.22, ny: 0.78 },
+    { nx: 0.5, ny: 0.22 },
+    { nx: 0.5, ny: 0.78 },
+    { nx: 0.22, ny: 0.5 },
+    { nx: 0.78, ny: 0.5 },
+  ];
+
+  // Score each candidate by how much peak stress it reduces when added
+  const scored = candidates.map((cand) => {
+    let maxVm = 0;
+    for (let gy = 0; gy < 9; gy++) {
+      const ny = (gy + 0.5) / 9;
+      for (let gx = 0; gx < 9; gx++) {
+        const nx = (gx + 0.5) / 9;
+        const r = evalPlateMechanics(nx, ny, m, n, material, thicknessMm, areaMm2, aspectRatio, [cand]);
+        if (r.vonMisesMpa > maxVm) maxVm = r.vonMisesMpa;
+      }
+    }
+    return { cand, maxVm };
+  });
+
+  scored.sort((a, b) => a.maxVm - b.maxVm);
+  return scored.slice(0, Math.max(1, Math.min(candidates.length, count))).map((s) => s.cand);
 }
 
 export function getStoredActiveMode(): {

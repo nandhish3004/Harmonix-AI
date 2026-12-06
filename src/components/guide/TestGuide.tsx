@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
+import { usePathname } from "next/navigation";
 import {
   Check,
   Eye,
@@ -12,313 +13,300 @@ import {
   SkipForward,
   Sliders,
   Stethoscope,
+  Volume2,
+  X,
 } from "lucide-react";
 import { speak, cancelSpeech, sleep, isVoiceOn } from "@/utils/voice";
 import { useAutopilot } from "@/context/autopilot";
 import { VoiceToggle } from "@/components/ui/VoiceToggle";
+import { getUiCopy } from "@/utils/i18n";
 
-export type GuideKind = "setup" | "scan" | "tap" | "ar" | "safety" | "health";
+export type GuideKind =
+  | "setup"
+  | "scan"
+  | "material"
+  | "tap"
+  | "ar"
+  | "twin"
+  | "modes"
+  | "safety"
+  | "stress"
+  | "health"
+  | "export";
 
-const GUIDES: Record<GuideKind, { Icon: React.ElementType; title: string; cta: string; steps: string[] }> = {
+const ROUTE_KIND: Record<string, GuideKind> = {
+  "/setup": "setup",
+  "/scan": "scan",
+  "/material": "material",
+  "/viewport": "ar",
+  "/tuner": "twin",
+  "/modes": "modes",
+  "/safety": "safety",
+  "/stress": "stress",
+  "/defects": "health",
+  "/export": "export",
+};
+
+const GUIDE_PREF_KEY = "harmonix_guide_pref"; // "yes" | "no"
+
+/** Realistic 3D-projected HTML5 Canvas device & workpiece placement renderer. */
+export const Placement3DCanvas: React.FC<{ kind: GuideKind }> = ({ kind }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const W = 360;
+    const H = 210;
+    canvas.width = W;
+    canvas.height = H;
+
+    let raf = 0;
+    const start = performance.now();
+
+    const draw = (now: number) => {
+      const t = (now - start) / 1000;
+      ctx.clearRect(0, 0, W, H);
+
+      // Studio radial backdrop
+      const bg = ctx.createLinearGradient(0, 0, 0, H);
+      bg.addColorStop(0, "#0B161A");
+      bg.addColorStop(1, "#13262C");
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, W, H);
+
+      // Camera parameters with gentle 3D parallax
+      const yaw = 0.52 + Math.sin(t * 0.7) * 0.12;
+      const pitch = 0.56;
+      const cosY = Math.cos(yaw), sinY = Math.sin(yaw);
+      const cosP = Math.cos(pitch), sinP = Math.sin(pitch);
+
+      const proj = (x: number, y: number, z: number): [number, number, number] => {
+        const rx = x * cosY - z * sinY;
+        const rz = x * sinY + z * cosY;
+        const ry = y * cosP - rz * sinP;
+        const dz = y * sinP + rz * cosP;
+        const scale = 340 / (340 + dz);
+        return [W * 0.5 + rx * scale, H * 0.62 - ry * scale, dz];
+      };
+
+      const fillPoly = (pts: [number, number, number][], fill: string, stroke?: string) => {
+        ctx.beginPath();
+        pts.forEach(([px, py], i) => (i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
+        ctx.closePath();
+        ctx.fillStyle = fill;
+        ctx.fill();
+        if (stroke) {
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+        }
+      };
+
+      // 3D Desk grid plane (y = 0)
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.12)";
+      ctx.lineWidth = 1;
+      for (let g = -120; g <= 120; g += 30) {
+        const [x1, y1] = proj(g, 0, -100);
+        const [x2, y2] = proj(g, 0, 100);
+        ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+        const [x3, y3] = proj(-120, 0, g * 0.8);
+        const [x4, y4] = proj(120, 0, g * 0.8);
+        ctx.beginPath(); ctx.moveTo(x3, y3); ctx.lineTo(x4, y4); ctx.stroke();
+      }
+
+      // Draw 3D extruded slab helper
+      const drawSlab = (cx: number, cy: number, cz: number, sx: number, sy: number, sz: number, topCol: string, sideCol: string) => {
+        const hx = sx / 2, hz = sz / 2;
+        const p = [
+          proj(cx - hx, cy, cz - hz),
+          proj(cx + hx, cy, cz - hz),
+          proj(cx + hx, cy, cz + hz),
+          proj(cx - hx, cy, cz + hz),
+          proj(cx - hx, cy + sy, cz - hz),
+          proj(cx + hx, cy + sy, cz - hz),
+          proj(cx + hx, cy + sy, cz + hz),
+          proj(cx - hx, cy + sy, cz + hz),
+        ];
+        // Shadow on desk
+        fillPoly([proj(cx - hx + 4, 0, cz - hz + 4), proj(cx + hx + 4, 0, cz - hz + 4), proj(cx + hx + 4, 0, cz + hz + 4), proj(cx - hx + 4, 0, cz + hz + 4)], "rgba(0,0,0,0.42)");
+        // Front/right sides
+        fillPoly([p[3], p[2], p[6], p[7]], sideCol);
+        fillPoly([p[1], p[2], p[6], p[5]], sideCol);
+        // Top face
+        fillPoly([p[4], p[5], p[6], p[7]], topCol, "rgba(255,255,255,0.28)");
+        return p;
+      };
+
+      // Draw 3D Smartphone hovering above
+      const drawPhone3D = (px: number, py: number, pz: number, upright = false) => {
+        if (upright) {
+          drawSlab(px, py, pz, 46, 86, 8, "#1E293B", "#0F172A");
+          const scr = [proj(px - 20, py + 6, pz + 4.5), proj(px + 20, py + 6, pz + 4.5), proj(px + 20, py + 80, pz + 4.5), proj(px - 20, py + 80, pz + 4.5)];
+          fillPoly(scr, "#0EA5E9", "#38BDF8");
+        } else {
+          // Parallel horizontal 3D phone
+          drawSlab(px, py, pz, 76, 6, 42, "#1E293B", "#0F172A");
+          // Camera lens ring underneath
+          const [lx, ly] = proj(px - 18, py - 1, pz - 6);
+          ctx.beginPath();
+          ctx.arc(lx, ly, 4.5, 0, Math.PI * 2);
+          ctx.fillStyle = "#38BDF8";
+          ctx.fill();
+        }
+      };
+
+      if (kind === "setup") {
+        drawPhone3D(0, 6, 0, true);
+        const [lx, ly] = proj(0, 74, 6);
+        const pulse = 8 + Math.sin(t * 4) * 3;
+        ctx.beginPath();
+        ctx.arc(lx, ly, pulse, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(14, 178, 154, 0.8)";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      } else if (kind === "scan" || kind === "ar") {
+        const boardPts = drawSlab(0, 2, 0, 118, 6, 86, "#166534", "#0F3D22");
+        const hoverY = 84 + Math.sin(t * 2) * 4;
+        // FOV 3D frustum rays
+        const [camX, camY] = proj(0, hoverY, 0);
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
+        ctx.lineWidth = 1.4;
+        [4, 5, 6, 7].forEach((idx, k) => {
+          const [bx, by] = boardPts[idx];
+          ctx.beginPath(); ctx.moveTo(camX, camY); ctx.lineTo(bx, by); ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(bx, by, 3.8, 0, Math.PI * 2);
+          ctx.fillStyle = kind === "ar" ? "#4ADE80" : "#38BDF8";
+          ctx.fill();
+          ctx.fillStyle = "#F8FAFC";
+          ctx.font = "bold 9px monospace";
+          ctx.fillText(`P${k + 1}`, bx + 5, by - 4);
+        });
+        drawPhone3D(0, hoverY, 0, false);
+
+        // 30 cm vertical callout
+        const [d1x, d1y] = proj(74, 4, 0);
+        const [d2x, d2y] = proj(74, hoverY, 0);
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = "#38BDF8";
+        ctx.beginPath(); ctx.moveTo(d1x, d1y); ctx.lineTo(d2x, d2y); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = "#38BDF8";
+        ctx.font = "bold 10px monospace";
+        ctx.fillText("30 cm · 0°", d1x + 6, (d1y + d2y) * 0.5);
+      } else if (kind === "material") {
+        drawSlab(0, 2, 0, 120, 7, 86, "#334155", "#1E293B");
+        // Moving specular reflection across 3D surface
+        const sx = -45 + ((t * 45) % 90);
+        const sPoly = [proj(sx - 10, 9.5, -40), proj(sx + 10, 9.5, -40), proj(sx + 18, 9.5, 40), proj(sx - 2, 9.5, 40)];
+        fillPoly(sPoly, "rgba(255,255,255,0.28)");
+        const [lx, ly] = proj(0, 96, 0);
+        ctx.beginPath();
+        ctx.arc(lx, ly, 10 + Math.sin(t * 3) * 2, 0, Math.PI * 2);
+        ctx.fillStyle = "#FBBF24";
+        ctx.fill();
+      } else if (kind === "twin" || kind === "modes" || kind === "safety" || kind === "stress") {
+        // 3D Standoff pillars at corners
+        for (const [sx, sz] of [[-46, -32], [46, -32], [46, 32], [-46, 32]]) {
+          drawSlab(sx, 0, sz, 10, 14, 10, "#818CF8", "#4F46E5");
+        }
+        // 3D animated bending Chladni plate mesh
+        const cols = 8, rows = 6;
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const u0 = c / cols, u1 = (c + 1) / cols;
+            const v0 = r / rows, v1 = (r + 1) / rows;
+            const zAt = (u: number, v: number) =>
+              16 + 11 * Math.sin(t * 3.5) * Math.sin(2 * Math.PI * u) * Math.sin(2 * Math.PI * v);
+            const p00 = proj((u0 - 0.5) * 120, zAt(u0, v0), (v0 - 0.5) * 86);
+            const p10 = proj((u1 - 0.5) * 120, zAt(u1, v0), (v0 - 0.5) * 86);
+            const p11 = proj((u1 - 0.5) * 120, zAt(u1, v1), (v1 - 0.5) * 86);
+            const p01 = proj((u0 - 0.5) * 120, zAt(u0, v1), (v1 - 0.5) * 86);
+            const amp = Math.abs(Math.sin(2 * Math.PI * ((u0 + u1) / 2)) * Math.sin(2 * Math.PI * ((v0 + v1) / 2)));
+            const hue = kind === "stress" ? 10 + (1 - amp) * 120 : 175 - amp * 155;
+            fillPoly([p00, p10, p11, p01], `hsla(${hue}, 82%, 52%, 0.85)`, "rgba(255,255,255,0.22)");
+          }
+        }
+      } else {
+        // health / export: dual 3D comparison plates
+        drawSlab(-55, 2, 0, 80, 6, 72, "#15803D", "#0F3D22");
+        drawSlab(55, 2, 0, 80, 6, 72, kind === "health" ? "#991B1B" : "#0284C7", "#1E293B");
+        const [rx, ry] = proj(55, 22, 0);
+        ctx.fillStyle = kind === "health" ? "#F87171" : "#4ADE80";
+        ctx.font = "bold 11px monospace";
+        ctx.textAlign = "center";
+        ctx.fillText(kind === "health" ? "Δf NDT SCAN" : "AUDIT READY ✓", rx, ry);
+        ctx.textAlign = "left";
+      }
+
+      raf = requestAnimationFrame(draw);
+    };
+
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  }, [kind]);
+
+  return <canvas ref={canvasRef} className="w-full h-[210px] block bg-[#0B161A]" />;
+};
+
+const GUIDES: Record<"setup" | "scan" | "tap" | "ar" | "safety" | "health", { Icon: React.ElementType; title: string; cta: string; steps: string[] }> = {
   setup: {
     Icon: Sliders,
-    title: "Quick Check",
+    title: "Sensor Calibration",
     cta: "Start check",
     steps: [
       "Hold your phone upright and keep it steady.",
-      "Allow the camera and microphone when your browser asks.",
-      "Stay in a quiet room. I will measure the background noise.",
-      "Wait for the green ticks. Then you are ready to scan.",
+      "Allow camera access when prompted.",
+      "Verify optical readiness to proceed.",
     ],
   },
   scan: {
     Icon: ScanLine,
-    title: "Scan Your Board",
+    title: "3D Scan Placement",
     cta: "Start scanning",
     steps: [
-      "Place the board flat on a plain surface that contrasts with it, like a desk.",
-      "Hold your phone about thirty centimeters above, looking straight down.",
-      "Keep the whole board inside the frame and stay steady for two seconds.",
-      "The four corners snap on automatically. You can drag them to fine tune.",
+      "Place the workpiece flat on a plain contrasting desk.",
+      "Hold your phone 30 cm directly above, parallel to the board.",
+      "Wait for all 4 corners (P1–P4) to lock cleanly.",
     ],
   },
   tap: {
     Icon: Mic,
-    title: "Tap Test",
-    cta: "Start tap test",
-    steps: [
-      "Rest the board on a soft towel or hold it lightly by one edge.",
-      "Put your phone's microphone close to the board, about five centimeters away.",
-      "When I say tap, hit the board once, firmly, with a pen or fingernail.",
-      "I will listen for three taps and average them for an accurate pitch. Stay quiet between taps.",
-    ],
+    title: "Vibration Check",
+    cta: "Start",
+    steps: ["Place item on foam or corner supports matching your setup."],
   },
   ar: {
     Icon: Eye,
     title: "Live AR View",
     cta: "Open AR",
     steps: [
-      "Point the camera at your board from above.",
-      "Move slowly. The colored overlay follows the board.",
-      "Red means it shakes a lot. Blue and green mean calm.",
-      "I will automatically find the frequency where your board resonates.",
+      "Hold the phone 30 cm above the item.",
+      "Move slowly while the overlay locks onto the corners.",
     ],
   },
   safety: {
     Icon: ShieldCheck,
     title: "Part Safety",
-    cta: "Check my parts",
+    cta: "Check parts",
     steps: [
-      "Each important part on your board is shown as a card.",
-      "Green zones barely move. Red zones shake and can crack parts.",
-      "I will add support screws automatically to protect risky parts. You can also drag parts yourself.",
+      "Green spots are calm; red zones shake most.",
+      "Place supports at green spots to protect parts.",
     ],
   },
   health: {
     Icon: Stethoscope,
     title: "Health Check",
-    cta: "Run health check",
+    cta: "Run check",
     steps: [
-      "I compare your measured pitch with a healthy reference.",
-      "A lower pitch means the board lost stiffness. That can mean a crack or hidden gap.",
-      "Within fifteen hertz of the reference is considered healthy.",
+      "Keep item steady at room temperature.",
+      "AI checks surface and structure for any damage.",
     ],
   },
-};
-
-/** Step-synchronized animated how-to diagrams (360x210 crisp SVG + SMIL). */
-const GuideAnimation: React.FC<{ kind: GuideKind; step: number }> = ({ kind, step }) => {
-  const board = (x: number, y: number, w: number, h: number) => (
-    <g>
-      <rect x={x} y={y} width={w} height={h} rx="4" fill="#15803D" stroke="#FACC15" strokeWidth="2" />
-      <line x1={x + 10} y1={y + h * 0.3} x2={x + w - 10} y2={y + h * 0.3} stroke="#4ADE80" strokeWidth="1.5" />
-      <line x1={x + 10} y1={y + h * 0.7} x2={x + w - 10} y2={y + h * 0.7} stroke="#4ADE80" strokeWidth="1.5" />
-      <rect x={x + w / 2 - 14} y={y + h / 2 - 7} width="28" height="14" fill="#1E293B" />
-    </g>
-  );
-
-  return (
-    <svg viewBox="0 0 360 210" className="w-full h-auto">
-      <rect width="360" height="210" fill="#F1F5F9" className="dark:hidden" />
-      <rect width="360" height="210" fill="#101F23" className="hidden dark:block" />
-
-      {kind === "scan" && (
-        <>
-          {/* Left Scene: Physical Setup */}
-          <rect x="10" y="168" width="210" height="32" rx="4" fill="#CBD5E1" />
-          <text x="18" y="188" fontSize="9.5" fill="#334155" fontWeight="bold">PLAIN FLAT DESK SURFACE</text>
-
-          {/* Workpiece flat on desk */}
-          {board(42, 148, 124, 20)}
-
-          {/* Callout: Place flat vs don't hold in hand */}
-          <g opacity={step === 0 ? 1 : 0.72}>
-            <rect x="14" y="108" width="128" height="20" rx="6" fill="#DCFCE7" stroke="#16A34A" strokeWidth="1.2" />
-            <text x="78" y="121" fontSize="8.5" fill="#166534" fontWeight="bold" textAnchor="middle">
-              PLACE FLAT ON DESK
-            </text>
-            <rect x="14" y="130" width="108" height="15" rx="5" fill="#FEE2E2" stroke="#EF4444" strokeWidth="1" />
-            <text x="68" y="140.5" fontSize="7.5" fill="#991B1B" fontWeight="bold" textAnchor="middle">
-              DO NOT HOLD IN HAND
-            </text>
-          </g>
-
-          {/* Top Phone Held Parallel 0 deg Tilt */}
-          <g opacity={step === 1 || step === 2 ? 1 : 0.75}>
-            <animateTransform attributeName="transform" type="translate" values="0 0;0 -4;0 0" dur="2.6s" repeatCount="indefinite" />
-            <rect x="76" y="18" width="56" height="14" rx="4" fill="#0F172A" />
-            <rect x="98" y="31" width="12" height="5" rx="2" fill="#38BDF8" />
-            <rect x="142" y="16" width="54" height="16" rx="5" fill="#E0F2FE" stroke="#0284C7" strokeWidth="1" />
-            <text x="169" y="27" fontSize="8" fill="#0369A1" fontWeight="bold" textAnchor="middle">0° PARALLEL</text>
-          </g>
-
-          {/* Camera FOV Cone */}
-          <polygon points="100,36 108,36 166,148 42,148" fill="#0EA5E9" opacity="0.16">
-            <animate attributeName="opacity" values="0.10;0.28;0.10" dur="1.8s" repeatCount="indefinite" />
-          </polygon>
-
-          {/* 30 cm Height Dimension */}
-          <line x1="176" y1="32" x2="176" y2="148" stroke="#0284C7" strokeWidth="1.2" strokeDasharray="3 3" />
-          <line x1="171" y1="32" x2="181" y2="32" stroke="#0284C7" strokeWidth="1.5" />
-          <line x1="171" y1="148" x2="181" y2="148" stroke="#0284C7" strokeWidth="1.5" />
-          <rect x="180" y="76" width="44" height="24" rx="4" fill="#FFFFFF" stroke="#BAE6FD" />
-          <text x="202" y="87" fontSize="8.5" fill="#0369A1" fontWeight="bold" textAnchor="middle">30 cm</text>
-          <text x="202" y="96" fontSize="7" fill="#64748B" textAnchor="middle">(1 ft)</text>
-
-          {/* Right Inset: Phone Camera Screen View */}
-          <rect x="232" y="16" width="118" height="178" rx="14" fill="#0F172A" stroke="#334155" strokeWidth="2" />
-          <rect x="240" y="30" width="102" height="148" rx="8" fill="#1E293B" />
-          <text x="291" y="25" fontSize="7.5" fill="#94A3B8" fontWeight="bold" textAnchor="middle">CAMERA VIEW</text>
-
-          {/* Centered PCB inside phone view with margins */}
-          <rect x="258" y="64" width="66" height="82" rx="4" fill="#15803D" stroke="#FACC15" strokeWidth="1.5" />
-          <rect x="281" y="96" width="20" height="16" fill="#0F172A" />
-          <rect x="255" y="61" width="72" height="88" rx="3" fill="none" stroke="#10B981" strokeWidth="1.5" strokeDasharray="4 3" />
-
-          {/* Corner pins P1-P4 */}
-          {[
-            [255, 61, "P1"],
-            [327, 61, "P2"],
-            [327, 149, "P3"],
-            [255, 149, "P4"],
-          ].map(([cx, cy, lbl], idx) => (
-            <g key={String(lbl)}>
-              <circle cx={Number(cx)} cy={Number(cy)} r="4" fill="#0EA5E9">
-                <animate attributeName="r" values="3.5;5.5;3.5" dur="1.4s" begin={`${idx * 0.2}s`} repeatCount="indefinite" />
-              </circle>
-              <text x={Number(cx) + (idx === 0 || idx === 3 ? -12 : 6)} y={Number(cy) + 3} fontSize="7" fill="#38BDF8" fontWeight="bold">
-                {lbl}
-              </text>
-            </g>
-          ))}
-          <text x="291" y="170" fontSize="7.2" fill="#E2E8F0" fontWeight="bold" textAnchor="middle">
-            LEAVE MARGIN AROUND EDGES
-          </text>
-        </>
-      )}
-
-      {kind === "tap" && (
-        <>
-          {/* Desk Base */}
-          <rect x="10" y="170" width="340" height="30" rx="4" fill="#CBD5E1" />
-
-          {/* Soft Foam / Folded Towel Support under Center Only */}
-          <rect x="74" y="152" width="68" height="18" rx="6" fill="#A5B4FC" stroke="#6366F1" strokeWidth="1.5" />
-          <text x="108" y="164" fontSize="7.2" fill="#312E81" fontWeight="bold" textAnchor="middle">SOFT TOWEL</text>
-
-          {/* Board Balanced on Center Towel so Edges Hang Free to Ring */}
-          <g>
-            <animateTransform attributeName="transform" type="rotate" values="0 108 144;-1.2 108 144;1.2 108 144;0 108 144" dur="1.6s" repeatCount="indefinite" />
-            {board(24, 134, 168, 18)}
-          </g>
-          <text x="36" y="128" fontSize="7.5" fill="#0369A1" fontWeight="bold">FREE EDGES TO RING</text>
-          <text x="108" y="187" fontSize="8" fill="#475569" fontWeight="bold" textAnchor="middle">SUPPORT ONLY AT CENTER</text>
-
-          {/* Firm Pen Tap on Top Surface */}
-          <g opacity={step === 2 ? 1 : 0.85}>
-            <animateTransform attributeName="transform" type="translate" values="0 -14;0 14;0 -14;0 -14" keyTimes="0;0.18;0.38;1" dur="1.9s" repeatCount="indefinite" />
-            <line x1="78" y1="44" x2="96" y2="116" stroke="#F59E0B" strokeWidth="6" strokeLinecap="round" />
-            <polygon points="94,115 100,114 98,123" fill="#334155" />
-          </g>
-          <rect x="16" y="34" width="96" height="18" rx="6" fill="#FEF3C7" stroke="#D97706" strokeWidth="1" />
-          <text x="64" y="46" fontSize="8" fill="#92400E" fontWeight="bold" textAnchor="middle">QUICK FIRM TAP!</text>
-
-          {/* Acoustic Wave Arcs Moving Right Toward Phone Bottom Mic */}
-          {[0, 1, 2].map((i) => (
-            <path
-              key={i}
-              d={`M ${198 + i * 11} 126 Q ${206 + i * 11} 142 ${198 + i * 11} 158`}
-              fill="none"
-              stroke="#0EA5E9"
-              strokeWidth="2.5"
-              strokeLinecap="round"
-            >
-              <animate attributeName="opacity" values="0;0.95;0" dur="1.9s" begin={`${0.28 + i * 0.16}s`} repeatCount="indefinite" />
-            </path>
-          ))}
-
-          {/* Bidirectional 3-5 cm Gap Arrow */}
-          <line x1="194" y1="104" x2="252" y2="104" stroke="#0284C7" strokeWidth="1.8" />
-          <polygon points="194,104 200,101 200,107" fill="#0284C7" />
-          <polygon points="252,104 246,101 246,107" fill="#0284C7" />
-          <rect x="195" y="80" width="56" height="18" rx="5" fill="#E0F2FE" stroke="#0284C7" />
-          <text x="223" y="92" fontSize="8.5" fill="#0369A1" fontWeight="bold" textAnchor="middle">3–5 cm GAP</text>
-
-          {/* Phone Oriented with Bottom Mic Port Facing Board Edge */}
-          <rect x="254" y="106" width="94" height="54" rx="10" fill="#0F172A" stroke="#334155" strokeWidth="2" />
-          <rect x="266" y="112" width="74" height="42" rx="5" fill="#1E293B" />
-          {/* Bottom Edge USB-C + Mic Port Highlight */}
-          <rect x="252" y="128" width="4" height="12" rx="1" fill="#94A3B8" />
-          <circle cx="256" cy="144" r="4" fill="#10B981">
-            <animate attributeName="r" values="3.5;6;3.5" dur="1s" repeatCount="indefinite" />
-          </circle>
-          <rect x="242" y="42" width="106" height="28" rx="6" fill="#DCFCE7" stroke="#16A34A" strokeWidth="1.2" />
-          <text x="295" y="54" fontSize="8" fill="#166534" fontWeight="bold" textAnchor="middle">POINT BOTTOM MIC</text>
-          <text x="295" y="64" fontSize="7.5" fill="#166534" fontWeight="bold" textAnchor="middle">AT BOARD EDGE</text>
-          <line x1="286" y1="70" x2="258" y2="140" stroke="#16A34A" strokeWidth="1.2" strokeDasharray="3 2" />
-          <text x="303" y="136" fontSize="7.5" fill="#94A3B8" fontWeight="bold" textAnchor="middle">DO NOT COVER MIC</text>
-        </>
-      )}
-
-      {kind === "ar" && (
-        <>
-          <rect x="10" y="170" width="340" height="30" rx="4" fill="#CBD5E1" />
-          <polygon points="75,168 285,168 308,124 98,124" fill="#15803D" stroke="#FACC15" strokeWidth="2" />
-          <polygon points="98,124 308,124 285,168 75,168" fill="#0EA5E9" opacity="0.24">
-            <animate attributeName="opacity" values="0.12;0.38;0.12" dur="1.8s" repeatCount="indefinite" />
-          </polygon>
-          <g>
-            <animateTransform attributeName="transform" type="translate" values="-22 0;22 0;-22 0" dur="3.2s" repeatCount="indefinite" />
-            <rect x="148" y="18" width="64" height="78" rx="10" fill="#0F172A" stroke="#334155" strokeWidth="1.5" />
-            <rect x="154" y="25" width="52" height="58" rx="5" fill="#0D191C" />
-            <path d="M158 54 Q170 36 180 54 T202 54" stroke="#22D3EE" strokeWidth="2.2" fill="none">
-              <animate attributeName="d" dur="1.5s" repeatCount="indefinite"
-                values="M158 54 Q170 36 180 54 T202 54;M158 54 Q170 72 180 54 T202 54;M158 54 Q170 36 180 54 T202 54" />
-            </path>
-            <path d="M158 66 Q170 50 180 66 T202 66" stroke="#F59E0B" strokeWidth="2.2" fill="none">
-              <animate attributeName="d" dur="1.5s" repeatCount="indefinite"
-                values="M158 66 Q170 50 180 66 T202 66;M158 66 Q170 80 180 66 T202 66;M158 66 Q170 50 180 66 T202 66" />
-            </path>
-          </g>
-          <text x="180" y="189" fontSize="9.5" fill="#334155" fontWeight="bold" textAnchor="middle">
-            KEEP BOARD IN FRAME · MOVE SLOWLY
-          </text>
-        </>
-      )}
-
-      {kind === "setup" && (
-        <>
-          <rect x="34" y="20" width="84" height="166" rx="14" fill="#0F172A" />
-          <rect x="42" y="32" width="68" height="138" rx="7" fill="#1E293B" />
-          <circle cx="76" cy="26" r="3" fill="#38BDF8">
-            <animate attributeName="opacity" values="1;0.25;1" dur="1.2s" repeatCount="indefinite" />
-          </circle>
-          {["Camera ready", "Mic ready", "Quiet room"].map((t, i) => (
-            <g key={t} opacity={step >= i ? 1 : 0.45}>
-              <rect x="144" y={36 + i * 48} width="188" height="36" rx="10" fill="#FFFFFF" stroke={step === i ? "#0284C7" : "#CBD5E1"} strokeWidth={step === i ? 2 : 1} />
-              <text x="162" y={59 + i * 48} fontSize="13" fill="#0F172A" fontWeight="bold">{t}</text>
-              <path d={`M296 ${54 + i * 48} l6 6 l13 -15`} stroke="#16A34A" strokeWidth="3.5" fill="none" strokeLinecap="round" opacity={step >= i ? 1 : 0.25} />
-            </g>
-          ))}
-        </>
-      )}
-
-      {kind === "safety" && (
-        <>
-          <rect x="36" y="34" width="288" height="136" rx="12" fill="#15803D" stroke="#FACC15" strokeWidth="2" />
-          <circle cx="104" cy="102" r="38" fill="#EF4444" opacity="0.55" />
-          <circle cx="256" cy="102" r="38" fill="#22C55E" opacity="0.6" />
-          <text x="104" y="154" fontSize="10.5" fill="#FEE2E2" fontWeight="bold" textAnchor="middle">SHAKES (DANGER)</text>
-          <text x="256" y="154" fontSize="10.5" fill="#DCFCE7" fontWeight="bold" textAnchor="middle">CALM NODE (SAFE)</text>
-          <g>
-            <animateTransform attributeName="transform" type="translate" values="0 0;0 0;152 0;152 0" keyTimes="0;0.22;0.58;1" dur="3.6s" repeatCount="indefinite" />
-            <rect x="86" y="90" width="36" height="24" rx="4" fill="#EF4444">
-              <animate attributeName="fill" values="#EF4444;#EF4444;#16A34A;#16A34A" keyTimes="0;0.22;0.58;1" dur="3.6s" repeatCount="indefinite" />
-            </rect>
-            <circle cx="128" cy="122" r="9" fill="#F59E0B" stroke="#0F172A" strokeWidth="2" />
-          </g>
-        </>
-      )}
-
-      {kind === "health" && (
-        <>
-          {board(26, 86, 134, 62)}
-          {board(200, 86, 134, 62)}
-          <polyline points="224,86 238,106 228,120 246,134 234,148" fill="none" stroke="#EF4444" strokeWidth="3">
-            <animate attributeName="opacity" values="0;1;1" keyTimes="0;0.35;1" dur="2.4s" repeatCount="indefinite" />
-          </polyline>
-          <path d="M26 48 q12 -22 24 0 t24 0 t24 0 t24 0 t24 0" stroke="#0EA5E9" strokeWidth="3" fill="none" strokeDasharray="240" strokeDashoffset="240">
-            <animate attributeName="stroke-dashoffset" values="240;0" dur="2s" repeatCount="indefinite" />
-          </path>
-          <path d="M200 48 q18 -22 36 0 t36 0 t36 0 t26 0" stroke="#F59E0B" strokeWidth="3" fill="none" strokeDasharray="240" strokeDashoffset="240">
-            <animate attributeName="stroke-dashoffset" values="240;0" dur="2s" repeatCount="indefinite" />
-          </path>
-          <text x="93" y="172" fontSize="11.5" fill="#16A34A" fontWeight="bold" textAnchor="middle">Healthy · Normal Pitch</text>
-          <text x="267" y="172" fontSize="11.5" fill="#DC2626" fontWeight="bold" textAnchor="middle">Damaged · Lower Pitch</text>
-        </>
-      )}
-    </svg>
-  );
 };
 
 interface TestGuideProps {
@@ -328,7 +316,7 @@ interface TestGuideProps {
 }
 
 export const TestGuide: React.FC<TestGuideProps> = ({ kind, open, onDone }) => {
-  const guide = GUIDES[kind];
+  const guide = GUIDES[kind as keyof typeof GUIDES] ?? GUIDES.scan;
   const GuideIcon = guide.Icon;
   const { enabled } = useAutopilot();
   const [active, setActive] = useState<number>(0);
@@ -349,16 +337,15 @@ export const TestGuide: React.FC<TestGuideProps> = ({ kind, open, onDone }) => {
       const t0 = Date.now();
       if (isVoiceOn()) {
         await speak(guide.steps[i]);
-        const elapsed = Date.now() - t0;
-        await sleep(Math.max(600, 2800 - elapsed));
+        await sleep(Math.max(500, 2400 - (Date.now() - t0)));
       } else {
-        await sleep(3400);
+        await sleep(2800);
       }
     }
     if (runId.current !== id) return;
     setFinished(true);
     if (autopilotRef.current) {
-      await sleep(600);
+      await sleep(500);
       if (runId.current === id) onDoneRef.current();
     }
   };
@@ -380,44 +367,33 @@ export const TestGuide: React.FC<TestGuideProps> = ({ kind, open, onDone }) => {
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-[70] bg-slate-900/70 backdrop-blur-sm flex items-end justify-center">
+    <div className="fixed inset-0 z-[70] bg-slate-900/75 backdrop-blur-sm flex items-end justify-center">
       <div className="w-full max-w-[440px] bg-white dark:bg-[#0D191C] rounded-t-3xl p-5 pb-6 shadow-2xl max-h-[94vh] overflow-y-auto pop-in">
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-2.5">
             <span className="w-9 h-9 rounded-xl bg-sky-50 dark:bg-[#1C332E] border border-sky-200 dark:border-[#0EB29A]/40 text-sky-600 dark:text-[#0EB29A] flex items-center justify-center">
               <GuideIcon className="w-5 h-5" />
             </span>
-            <div className="leading-tight">
-              <div className="text-[10px] font-bold text-sky-600 dark:text-[#0EB29A]">HOW THIS TEST WORKS</div>
-              <h2 className="text-lg font-extrabold text-slate-900 dark:text-[#F5FDFF]">{guide.title}</h2>
-            </div>
+            <h2 className="text-lg font-extrabold text-slate-900 dark:text-[#F5FDFF]">{guide.title}</h2>
           </div>
           <VoiceToggle />
         </div>
 
         <div className="rounded-2xl overflow-hidden border border-slate-200 dark:border-[#294044] mb-3">
-          <GuideAnimation kind={kind} step={active} />
+          <Placement3DCanvas kind={kind} />
         </div>
 
         <ol className="space-y-2 mb-4">
           {guide.steps.map((s, i) => (
             <li
               key={i}
-              className={`flex gap-2.5 items-start rounded-xl px-3 py-2 text-[13px] leading-snug transition-all ${
+              className={`flex gap-2.5 items-start rounded-xl px-3 py-2 text-[13px] leading-snug ${
                 i === active && !finished
                   ? "bg-sky-50 dark:bg-[#1C332E] text-slate-900 dark:text-[#F5FDFF] font-semibold ring-1 ring-sky-300 dark:ring-[#0EB29A]"
-                  : i < active || finished
-                  ? "text-slate-500 dark:text-[#8C999A]"
-                  : "text-slate-400 dark:text-[#5E6D6E]"
+                  : "text-slate-500 dark:text-[#8C999A]"
               }`}
             >
-              <span
-                className={`mt-0.5 w-5 h-5 shrink-0 rounded-full text-[11px] font-bold flex items-center justify-center ${
-                  i <= active || finished
-                    ? "bg-sky-600 text-white dark:bg-[#0EB29A] dark:text-[#0D191C]"
-                    : "bg-slate-200 dark:bg-[#233A3D] text-slate-500"
-                }`}
-              >
+              <span className="mt-0.5 w-5 h-5 shrink-0 rounded-full text-[11px] font-bold flex items-center justify-center bg-sky-600 text-white dark:bg-[#0EB29A] dark:text-[#0D191C]">
                 {i < active || finished ? <Check className="w-3 h-3" /> : i + 1}
               </span>
               <span>{s}</span>
@@ -440,18 +416,163 @@ export const TestGuide: React.FC<TestGuideProps> = ({ kind, open, onDone }) => {
             }}
             className="flex-1 h-12 rounded-2xl bg-slate-900 text-white dark:bg-[#0EB29A] dark:text-[#0D191C] font-bold text-sm flex items-center justify-center gap-2"
           >
-            {finished || active >= guide.steps.length - 1 ? (
-              <>
-                <Play className="w-4 h-4" /> {guide.cta}
-              </>
-            ) : (
-              <>
-                <SkipForward className="w-4 h-4" /> Skip & {guide.cta.toLowerCase()}
-              </>
-            )}
+            {finished ? <Play className="w-4 h-4" /> : <SkipForward className="w-4 h-4" />}
+            <span>{guide.cta}</span>
           </button>
         </div>
       </div>
     </div>
+  );
+};
+
+/**
+ * Multilingual 3D Placement Guide & Opt-in Prompt:
+ * - Before OpenCV capture (/scan), asks if the user wants 3D placement guidance.
+ * - If Yes, shows the realistic 3D Canvas + voice guidance before each screen starts.
+ */
+export const StepPlacementCoach: React.FC = () => {
+  const pathname = usePathname();
+  const kind = ROUTE_KIND[pathname];
+  const copy = getUiCopy();
+  const stepCopy = kind ? copy.steps[pathname] : undefined;
+
+  const [pref, setPref] = useState<"ask" | "yes" | "no">("no");
+  const [modalOpen, setModalOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !kind || !stepCopy) return;
+    const saved = window.sessionStorage.getItem(GUIDE_PREF_KEY);
+    if (pathname === "/scan" && !saved) {
+      setPref("ask");
+      setModalOpen(false);
+      return;
+    }
+    if (saved === "yes") {
+      setPref("yes");
+      setModalOpen(true);
+      if (isVoiceOn()) void speak(stepCopy.voice, { interrupt: true });
+    } else {
+      setPref("no");
+      setModalOpen(false);
+    }
+    return () => cancelSpeech();
+  }, [pathname, kind, stepCopy]);
+
+  useEffect(() => {
+    const onOpen = () => {
+      setModalOpen(true);
+      if (stepCopy && isVoiceOn()) void speak(stepCopy.voice, { interrupt: true });
+    };
+    window.addEventListener("harmonix:open-3d-guide", onOpen);
+    return () => window.removeEventListener("harmonix:open-3d-guide", onOpen);
+  }, [stepCopy]);
+
+  if (!kind || !stepCopy) return null;
+
+  const choosePref = (choice: "yes" | "no") => {
+    if (typeof window !== "undefined") {
+      window.sessionStorage.setItem(GUIDE_PREF_KEY, choice);
+    }
+    setPref(choice);
+    if (choice === "yes") {
+      setModalOpen(true);
+      if (isVoiceOn()) void speak(stepCopy.voice, { interrupt: true });
+    } else {
+      setModalOpen(false);
+      cancelSpeech();
+    }
+  };
+
+  return (
+    <>
+      {/* Opt-in prompt before OpenCV edge capture */}
+      {pref === "ask" && (
+        <div className="fixed inset-0 z-[75] bg-slate-900/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-[380px] rounded-2xl bg-white dark:bg-[#0D191C] border border-slate-200 dark:border-[#294044] p-5 space-y-3.5 shadow-2xl">
+            <h3 className="text-base font-extrabold text-slate-900 dark:text-[#F5FDFF]">
+              {copy.guidePromptTitle}
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-[#8C999A] leading-relaxed">
+              {copy.guidePromptDesc}
+            </p>
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => choosePref("no")}
+                className="flex-1 min-h-[44px] rounded-xl border border-slate-300 dark:border-[#294044] text-xs font-bold text-slate-700 dark:text-[#8C999A]"
+              >
+                {copy.guideNo}
+              </button>
+              <button
+                type="button"
+                onClick={() => choosePref("yes")}
+                className="flex-1 min-h-[44px] rounded-xl bg-sky-600 dark:bg-[#0EB29A] text-white dark:text-[#0D191C] text-xs font-extrabold"
+              >
+                {copy.guideYes}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pre-screen 3D Placement + Voice Modal when opted in or tapped from header */}
+      {modalOpen && (
+        <div className="fixed inset-0 z-[75] bg-slate-900/75 backdrop-blur-sm flex items-end justify-center">
+          <div className="w-full max-w-[480px] bg-white dark:bg-[#0D191C] rounded-t-2xl p-5 pb-6 shadow-2xl space-y-3 pop-in">
+            <div className="flex items-center justify-between">
+              <div className="min-w-0">
+                <div className="text-[11px] font-mono font-bold text-sky-600 dark:text-[#0EB29A] uppercase">
+                  {stepCopy.title}
+                </div>
+                <div className="text-sm font-extrabold text-slate-900 dark:text-[#F5FDFF] truncate">
+                  {stepCopy.hint}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  cancelSpeech();
+                  setModalOpen(false);
+                }}
+                aria-label="Close guide"
+                className="w-11 h-11 rounded-full bg-slate-100 dark:bg-[#15282C] flex items-center justify-center text-slate-500"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="rounded-2xl overflow-hidden border border-slate-200 dark:border-[#294044]">
+              <Placement3DCanvas kind={kind} />
+            </div>
+
+            <p className="text-xs text-slate-600 dark:text-[#DDF0C2] leading-relaxed">
+              {stepCopy.voice}
+            </p>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => void speak(stepCopy.voice, { interrupt: true })}
+                className="min-h-[44px] px-4 rounded-xl border border-slate-300 dark:border-[#294044] text-xs font-bold text-slate-700 dark:text-[#F5FDFF] flex items-center gap-1.5"
+              >
+                <Volume2 className="w-4 h-4" />
+                <span>{copy.guideReplay}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  cancelSpeech();
+                  setModalOpen(false);
+                }}
+                className="flex-1 min-h-[44px] rounded-xl bg-slate-900 dark:bg-[#0EB29A] text-white dark:text-[#0D191C] text-xs font-extrabold flex items-center justify-center gap-1.5"
+              >
+                <Play className="w-4 h-4" />
+                <span>{copy.guideContinue}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   );
 };

@@ -16,6 +16,8 @@ import {
   RefreshCw,
   Lock,
   Unlock,
+  SwitchCamera,
+  FlipHorizontal2,
 } from "lucide-react";
 import { HudHeader } from "@/components/ui/HudHeader";
 import { ChamferedCard } from "@/components/ui/ChamferedCard";
@@ -26,16 +28,25 @@ import { useAutoAdvance } from "@/context/autopilot";
 import { detectQuadFromSource } from "@/hooks/useBoundaryDetection";
 import { useChladniShader } from "@/hooks/useChladniShader";
 import { speak } from "@/utils/voice";
+import { getUiCopy } from "@/utils/i18n";
 import {
+  BOUNDARY_FACTORS,
+  BoundaryCondition,
   chladniAmplitude,
   computeAllModes,
+  computeEigenfrequencyHz,
   ComputedHarmonicMode,
+  evalPlateMechanics,
   frequencyToMode,
   computeHomography,
   applyHomography,
+  getStoredBoundaryCondition,
+  getStoredMassRatio,
   getStoredMaterial,
+  getStoredStandoffs,
   getStoredThickness,
   getStoredPlateGeometry,
+  MATERIAL_CONSTANTS,
   MaterialData,
   Point2D,
   DEFAULT_MATERIAL,
@@ -43,6 +54,44 @@ import {
 
 type ViewMode = "ar" | "3d" | "2d";
 type ArVisualStyle = "sand" | "mesh";
+type InspectorTab = "live" | "material" | "tuner" | "modes" | "safety" | "stress" | "defects";
+
+const INLINE_MATERIALS: MaterialData[] = [
+  DEFAULT_MATERIAL,
+  {
+    id: "al6061",
+    name: "Aluminum 6061-T6",
+    code: "AL-6061",
+    category: "AEROSPACE ALLOY",
+    youngsModulusGpa: 68.9,
+    densityKgM3: 2700,
+    poissonRatio: 0.33,
+    acousticSpeedMs: 5050,
+    ...MATERIAL_CONSTANTS.al6061,
+  },
+  {
+    id: "steel",
+    name: "Stainless Steel 304",
+    code: "SS-304",
+    category: "STRUCTURAL STEEL",
+    youngsModulusGpa: 193.0,
+    densityKgM3: 8000,
+    poissonRatio: 0.29,
+    acousticSpeedMs: 5790,
+    ...MATERIAL_CONSTANTS.steel,
+  },
+  {
+    id: "acrylic",
+    name: "Acrylic / Polymer",
+    code: "PMMA-CLR",
+    category: "POLYMER SHEET",
+    youngsModulusGpa: 3.2,
+    densityKgM3: 1180,
+    poissonRatio: 0.37,
+    acousticSpeedMs: 2700,
+    ...MATERIAL_CONSTANTS.acrylic,
+  },
+];
 
 const DEFAULT_QUAD: Point2D[] = [
   { x: 52, y: 68 },
@@ -76,6 +125,7 @@ export default function ChladniViewportPage() {
   const micCtxRef = useRef<AudioContext | null>(null);
   const micAnalyserRef = useRef<AnalyserNode | null>(null);
   const micGainRef = useRef<number>(1.0);
+  const micNoiseFloorRef = useRef<number>(0.015);
 
   // 3D Orbit & Chladni sand particle physics refs
   const orbitYawRef = useRef<number>(0.45);
@@ -89,6 +139,8 @@ export default function ChladniViewportPage() {
   const [arStyle, setArStyle] = useState<ArVisualStyle>("sand");
   const [arAnchorLocked, setArAnchorLocked] = useState<boolean>(false);
   const [cameraActive, setCameraActive] = useState<boolean>(false);
+  const [facingMode, setFacingMode] = useState<"environment" | "user">("environment");
+  const [isMirrored, setIsMirrored] = useState<boolean>(false);
   const [arTargetVisible, setArTargetVisible] = useState<boolean>(true);
   const [scanThumbUrl, setScanThumbUrl] = useState<string | null>(null);
   const [freqSource, setFreqSource] = useState<"theoretical" | "measured">("theoretical");
@@ -107,6 +159,67 @@ export default function ChladniViewportPage() {
   const [allModes, setAllModes] = useState<ComputedHarmonicMode[]>([]);
   const [quad, setQuad] = useState<Point2D[]>(DEFAULT_QUAD);
   const [loaded, setLoaded] = useState<boolean>(false);
+  const [activeTab, setActiveTab] = useState<InspectorTab>("live");
+  const [boundary, setBoundary] = useState<BoundaryCondition>("ssss");
+  const [massRatio, setMassRatio] = useState<number>(0);
+  const [measuredTestHz, setMeasuredTestHz] = useState<number>(485);
+  const [isListeningTap, setIsListeningTap] = useState<boolean>(false);
+
+  const measureTapOnce = async () => {
+    if (isListeningTap) return;
+    setIsListeningTap(true);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      });
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ac = new AudioCtx();
+      if (ac.state === "suspended") await ac.resume();
+      const src = ac.createMediaStreamSource(stream);
+      const analyser = ac.createAnalyser();
+      analyser.fftSize = 2048;
+      src.connect(analyser);
+      const bins = new Uint8Array(analyser.frequencyBinCount);
+      let bestHz = frequency;
+      let bestVal = 0;
+      const start = Date.now();
+      await new Promise<void>((resolve) => {
+        const poll = () => {
+          analyser.getByteFrequencyData(bins);
+          for (let i = 4; i < bins.length; i++) {
+            const hz = (i * ac.sampleRate) / analyser.fftSize;
+            if (hz >= 100 && hz <= 2600 && bins[i] > bestVal) {
+              bestVal = bins[i];
+              bestHz = Math.round(hz);
+            }
+          }
+          if (Date.now() - start >= 1400) {
+            resolve();
+            return;
+          }
+          requestAnimationFrame(poll);
+        };
+        poll();
+      });
+      stream.getTracks().forEach((t) => t.stop());
+      await ac.close().catch(() => {});
+      if (bestVal > 20) {
+        setMeasuredTestHz(bestHz);
+        setFreqSource("measured");
+        localStorage.setItem("harmonix_measured_freq", String(bestHz));
+        localStorage.setItem("harmonix_freq_source", "measured");
+        setAiMessage(`Mic captured ${bestHz} Hz (expected ${frequency} Hz).`);
+      } else {
+        setAiMessage("Tap was too quiet — tap firmer near the mic or adjust slider.");
+      }
+    } catch {
+      setAiMessage("Allow Microphone access in browser or Android App Settings for Tap Check.");
+    } finally {
+      setIsListeningTap(false);
+    }
+  };
 
   const activeMode = frequencyToMode(
     frequency,
@@ -149,6 +262,8 @@ export default function ChladniViewportPage() {
     setPlateGeo(geo);
     const computed = computeAllModes(mat, thick, geo.areaMm2, geo.aspectRatio, 0);
     setAllModes(computed);
+    setBoundary(getStoredBoundaryCondition());
+    setMassRatio(getStoredMassRatio());
     const defaultMode = computed.find((m) => m.id === "mode-2-2") ?? computed[2] ?? computed[0];
 
     if (typeof window !== "undefined") {
@@ -249,13 +364,13 @@ export default function ChladniViewportPage() {
     }
 
     setAiMessage(
-      `Kirchhoff-Love FEA Mode ${target.indices} excited at ${solvedHz} Hz — watch the Chladni sand particles migrate to the zero-displacement nodal lines.`
+      `Pattern ${target.indices} at ${solvedHz} Hz — watch the surface particles settle on the calm lines.`
     );
-    void speak(`Exciting mode ${target.indices} at ${solvedHz} hertz.`, { interrupt: false });
+    void speak(`Exciting pattern ${target.indices} at ${solvedHz} hertz.`, { interrupt: false });
     setTimeout(() => setIsSolving(false), 750);
   }, [isSolving, loaded, material, thicknessMm, plateGeo, activeMode.m, activeMode.n, scatterSandGrains]);
 
-  useAutoAdvance(loaded && !guideOpen, 3200, () => router.push("/tuner"));
+  useAutoAdvance(loaded && !guideOpen && arTargetVisible, 3200, () => router.push("/tuner"));
 
   // Toggle Live Microphone-Coupled AR Vibration
   const toggleMicDrive = async () => {
@@ -286,14 +401,28 @@ export default function ChladniViewportPage() {
         micStreamRef.current = stream;
         micCtxRef.current = ac;
         micAnalyserRef.current = an;
+        micNoiseFloorRef.current = 0.015;
         setIsMicDriveOn(true);
         scatterSandGrains();
         setAiMessage("Live Mic Drive active — tap your board or speak to drive the Chladni sand & 3D mesh live!");
       }
     } catch {
-      setAiMessage("Microphone unavailable for live drive.");
+      setAiMessage("Allow Microphone access in browser or Android App Settings to use Live Mic Drive.");
     }
   };
+
+  // Load saved facingMode / mirror preference from /scan
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const savedFacing = localStorage.getItem("harmonix_facing_mode");
+    const savedMirror = localStorage.getItem("harmonix_mirrored");
+    if (savedFacing === "user" || savedFacing === "environment") {
+      setFacingMode(savedFacing);
+    }
+    if (savedMirror === "1" || savedMirror === "0") {
+      setIsMirrored(savedMirror === "1");
+    }
+  }, []);
 
   // Live camera pass-through for AR
   useEffect(() => {
@@ -308,7 +437,7 @@ export default function ChladniViewportPage() {
       try {
         if (navigator.mediaDevices?.getUserMedia && videoRef.current) {
           const stream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+            video: { facingMode: { ideal: facingMode }, width: { ideal: 1280 }, height: { ideal: 720 } },
           });
           if (cancelled) {
             stream.getTracks().forEach((t) => t.stop());
@@ -317,6 +446,15 @@ export default function ChladniViewportPage() {
           streamRef.current = stream;
           videoRef.current.srcObject = stream;
           await videoRef.current.play().catch(() => {});
+          const trackSettings = stream.getVideoTracks()[0]?.getSettings?.();
+          const resolvedFacing: "environment" | "user" =
+            trackSettings?.facingMode === "user" ? "user" : facingMode;
+          const isMobileUa = typeof navigator !== "undefined" && /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+          const autoMirror =
+            resolvedFacing === "user" || (!isMobileUa && trackSettings?.facingMode !== "environment");
+          if (typeof window !== "undefined" && localStorage.getItem("harmonix_mirrored") === null) {
+            setIsMirrored(autoMirror);
+          }
           setCameraActive(true);
         }
       } catch {
@@ -328,7 +466,7 @@ export default function ChladniViewportPage() {
       streamRef.current?.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     };
-  }, [viewMode]);
+  }, [viewMode, facingMode]);
 
   useEffect(() => {
     if (canvasRef.current) {
@@ -430,6 +568,7 @@ export default function ChladniViewportPage() {
 
     // Anchor immediately to the user's scanned board polygon from Screen 2
     let trackedQuad: Point2D[] = quad.map((p) => ({ ...p }));
+    let lostFrames = 0;
     const workCanvas = typeof document !== "undefined" ? document.createElement("canvas") : null;
     const micBuf = new Float32Array(256);
     const normW = plateGeo.aspectRatio >= 1 ? 1.0 : Math.max(0.45, plateGeo.aspectRatio);
@@ -449,7 +588,15 @@ export default function ChladniViewportPage() {
         let sum = 0;
         for (let i = 0; i < micBuf.length; i++) sum += micBuf[i] * micBuf[i];
         const rms = Math.sqrt(sum / micBuf.length);
-        micGainRef.current = 0.55 + Math.min(2.4, rms * 18);
+        // Adaptive ambient noise-floor tracker so background fan/traffic noise doesn't trigger false motion
+        const prevFloor = micNoiseFloorRef.current;
+        const nextFloor =
+          rms < prevFloor
+            ? prevFloor * 0.85 + rms * 0.15
+            : prevFloor * 0.995 + rms * 0.005;
+        micNoiseFloorRef.current = Math.max(0.004, Math.min(0.08, nextFloor));
+        const netRms = Math.max(0, rms - micNoiseFloorRef.current * 1.25);
+        micGainRef.current = 0.55 + Math.min(2.4, netRms * 22);
       } else {
         micGainRef.current = 1.0;
       }
@@ -458,10 +605,10 @@ export default function ChladniViewportPage() {
       phase += 0.14 * Math.min(1.6, micGainRef.current);
       frameTick++;
 
-      // Low-overhead 4 Hz camera refinement (every 15th frame) when unlocked
+      // Continuous 15 Hz camera re-tracking (every 4th frame) when unlocked
       if (
         !arAnchorLocked &&
-        frameTick % 15 === 0 &&
+        frameTick % 4 === 0 &&
         viewMode === "ar" &&
         cameraActive &&
         videoRef.current &&
@@ -476,18 +623,27 @@ export default function ChladniViewportPage() {
           360,
           null,
           workCanvas,
-          prevTrackState
+          prevTrackState,
+          null,
+          isMirrored
         );
         prevTrackState = res.track;
-        if (res.corners && res.corners.length === 4 && res.confidence >= 58) {
+        if (res.corners && res.corners.length === 4 && res.confidence >= 56) {
+          lostFrames = 0;
+          setArTargetVisible(true);
           trackedQuad = trackedQuad.map((p, idx) => {
             const delta = Math.hypot(res.corners![idx].x - p.x, res.corners![idx].y - p.y);
-            const alpha = delta < 2.5 ? 0 : delta < 9 ? 0.14 : 0.25;
+            const alpha = delta < 2.0 ? 0 : delta < 9 ? 0.25 : 0.4;
             return {
               x: p.x * (1 - alpha) + res.corners![idx].x * alpha,
               y: p.y * (1 - alpha) + res.corners![idx].y * alpha,
             };
           });
+        } else {
+          lostFrames++;
+          if (lostFrames >= 8) {
+            setArTargetVisible(false);
+          }
         }
       }
 
@@ -775,7 +931,7 @@ export default function ChladniViewportPage() {
         ctx.font = "bold 9px JetBrains Mono, monospace";
         ctx.textAlign = "center";
         ctx.fillText(
-          `LDV MODE ${activeMode.label} // MAX DEFLECTION ±${maxDeflectionUm} µm // Q=${activeMode.qFactor}`,
+          `MODE ${activeMode.label} // MAX FLEX ±${maxDeflectionUm} µm // STABILITY ${activeMode.qFactor}`,
           180,
           318
         );
@@ -799,6 +955,7 @@ export default function ChladniViewportPage() {
     activeMode.resonanceGain,
     plateGeo.aspectRatio,
     quad,
+    isMirrored,
   ]);
 
   const toggleAudioDrive = async () => {
@@ -827,6 +984,9 @@ export default function ChladniViewportPage() {
     osc.start();
     oscRef.current = osc;
     setIsAudioOn(true);
+    if (frequency < 250) {
+      setAiMessage("Low pitch (<250 Hz) — phone speakers roll off below 250 Hz; use an external speaker or tap the board.");
+    }
   };
 
   const modeBtn = (mode: ViewMode, label: string, Icon: React.ElementType) => (
@@ -847,16 +1007,16 @@ export default function ChladniViewportPage() {
     <div className="min-h-screen flex flex-col transition-colors duration-200">
       <HudHeader
         title="Live AR View"
-        step="SCREEN 04 // 10"
+        step="PHASE 2 // ANALYZE"
         backHref="/material"
         rightAction={
           <HudBadge variant="teal" dot>
             {viewMode === "ar"
               ? arAnchorLocked
-                ? "AR QUAD LOCKED"
+                ? "AR LOCKED"
                 : arTargetVisible && cameraActive
                 ? "LIVE AR TRACKED"
-                : "SCANNED QUAD AR"
+                : "SCANNED AR"
               : `${fps} FPS`}
           </HudBadge>
         }
@@ -903,6 +1063,8 @@ export default function ChladniViewportPage() {
               playsInline
               muted
               className={`absolute inset-0 w-full h-full object-cover ${
+                isMirrored ? "scale-x-[-1]" : ""
+              } ${
                 cameraActive ? "opacity-100" : "opacity-0"
               }`}
             />
@@ -934,7 +1096,7 @@ export default function ChladniViewportPage() {
               <Radio className="w-4 h-4 text-cyan-300 animate-pulse" />
               <div className="leading-tight">
                 <span className="text-[9px] text-white/75 block font-semibold">
-                  {freqSource === "measured" ? "MIC MEASURED" : "KIRCHHOFF-LOVE FEA"}
+                  {freqSource === "measured" ? "MEASURED" : "AI MODEL"}
                 </span>
                 <span className="text-sm font-extrabold text-white">{frequency} Hz</span>
               </div>
@@ -953,16 +1115,55 @@ export default function ChladniViewportPage() {
                   scatterSandGrains();
                 }}
                 className="px-2.5 py-1 rounded-full bg-black/60 border border-white/20 text-[10px] font-mono font-bold text-amber-200 hover:bg-black/80"
-                title="Toggle Chladni Sand Particles vs Mesh"
+                title="Toggle Particles vs 3D View"
               >
-                {arStyle === "sand" ? "SAND + LDV" : "FEA MESH"}
+                {arStyle === "sand" ? "PARTICLES" : "3D MESH"}
               </button>
+            )}
+            {viewMode === "ar" && cameraActive && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = facingMode === "environment" ? "user" : "environment";
+                    setFacingMode(next);
+                    const nextMirror = next === "user";
+                    setIsMirrored(nextMirror);
+                    if (typeof window !== "undefined") {
+                      localStorage.setItem("harmonix_facing_mode", next);
+                      localStorage.setItem("harmonix_mirrored", nextMirror ? "1" : "0");
+                    }
+                  }}
+                  className="p-1.5 rounded-full bg-black/60 border border-white/20 text-white/90 hover:bg-black/80"
+                  title="Switch Front / Back Camera"
+                >
+                  <SwitchCamera className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !isMirrored;
+                    setIsMirrored(next);
+                    if (typeof window !== "undefined") {
+                      localStorage.setItem("harmonix_mirrored", next ? "1" : "0");
+                    }
+                  }}
+                  className={`p-1.5 rounded-full border ${
+                    isMirrored
+                      ? "bg-sky-600/90 border-sky-400 text-white"
+                      : "bg-black/60 border-white/20 text-white/90 hover:bg-black/80"
+                  }`}
+                  title="Mirror Camera"
+                >
+                  <FlipHorizontal2 className="w-3.5 h-3.5" />
+                </button>
+              </>
             )}
             {viewMode === "ar" && (
               <button
                 onClick={() => setArAnchorLocked((v) => !v)}
                 className="p-1.5 rounded-full bg-black/60 border border-white/20 text-cyan-300 hover:bg-black/80"
-                title={arAnchorLocked ? "Unlock AR Quad Tracking" : "Lock AR Quad in Place"}
+                title={arAnchorLocked ? "Unlock AR Tracking" : "Lock AR in Place"}
               >
                 {arAnchorLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
               </button>
@@ -971,7 +1172,7 @@ export default function ChladniViewportPage() {
               <button
                 onClick={scatterSandGrains}
                 className="p-1.5 rounded-full bg-black/60 border border-white/20 text-white/90 hover:bg-black/80"
-                title="Re-scatter Chladni Sand Grains"
+                title="Re-scatter Particles"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
               </button>
@@ -988,18 +1189,6 @@ export default function ChladniViewportPage() {
             >
               {isAudioOn ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
               <span>{isAudioOn ? "Tone On" : "Tone"}</span>
-            </button>
-
-            <button
-              onClick={toggleMicDrive}
-              className={`px-2.5 py-1.5 rounded-full text-xs font-bold flex items-center gap-1 backdrop-blur-md transition-colors ${
-                isMicDriveOn
-                  ? "bg-emerald-500 text-slate-950 shadow-md"
-                  : "bg-white/15 text-white hover:bg-white/25"
-              }`}
-            >
-              <Mic className="w-3.5 h-3.5" />
-              <span>{isMicDriveOn ? "Mic Live" : "Mic React"}</span>
             </button>
           </div>
 
@@ -1040,7 +1229,7 @@ export default function ChladniViewportPage() {
         {/* Color legend */}
         <div className="flex items-center gap-2 px-1">
           <span className="text-[11px] font-semibold text-slate-600 dark:text-[#8C999A]">
-            Nodal Line (Sand settles)
+            Calm Line
           </span>
           <div
             className="flex-1 h-2.5 rounded-full"
@@ -1050,7 +1239,7 @@ export default function ChladniViewportPage() {
             }}
           />
           <span className="text-[11px] font-semibold text-slate-600 dark:text-[#8C999A]">
-            Antinode Peak
+            Peak Shake
           </span>
         </div>
 
@@ -1071,7 +1260,7 @@ export default function ChladniViewportPage() {
           className="flex items-center justify-center gap-2"
         >
           <Sparkles className="w-5 h-5" />
-          <span>Excite Mode &amp; Migrate Chladni Sand</span>
+          <span>Run Live Vibration</span>
         </HudButton>
 
         {/* Advanced manual slider */}
@@ -1105,15 +1294,292 @@ export default function ChladniViewportPage() {
           </ChamferedCard>
         )}
 
+        {/* 1-Tap Inline Inspector Tabs (All 10 Features Inside 1 Screen) */}
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          {[
+            { id: "live" as const, label: "Live AR" },
+            { id: "material" as const, label: "Material" },
+            { id: "tuner" as const, label: "Tuner" },
+            { id: "modes" as const, label: "Wave Shapes" },
+            { id: "safety" as const, label: "Part Safety" },
+            { id: "stress" as const, label: "Stress Map" },
+            { id: "defects" as const, label: "Health Check" },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={`shrink-0 px-3 py-1.5 rounded-full text-[11px] font-bold border transition-colors ${
+                activeTab === tab.id
+                  ? "bg-sky-600 text-white border-sky-600 dark:bg-[#0EB29A] dark:text-[#0D191C] dark:border-[#0EB29A]"
+                  : "bg-white dark:bg-[#15282C] border-slate-200 dark:border-[#294044] text-slate-700 dark:text-[#DDF0C2]"
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Inline Tab Content */}
+        {activeTab === "material" && (
+          <ChamferedCard className="p-3.5 space-y-2.5 pop-in">
+            <div className="flex items-center justify-between text-xs font-bold">
+              <span>Material &amp; Thickness</span>
+              <button
+                type="button"
+                onClick={() => router.push("/material")}
+                className="text-[11px] text-sky-600 dark:text-[#0EB29A]"
+              >
+                Full View ↗
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {INLINE_MATERIALS.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => {
+                    setMaterial(m);
+                    localStorage.setItem("harmonix_material", JSON.stringify(m));
+                    const nextModes = computeAllModes(m, thicknessMm, plateGeo.areaMm2, plateGeo.aspectRatio);
+                    setAllModes(nextModes);
+                    setFrequency(computeEigenfrequencyHz(activeMode.m, activeMode.n, m, thicknessMm, plateGeo.areaMm2, plateGeo.aspectRatio, 0, boundary, massRatio));
+                  }}
+                  className={`p-2 rounded-xl border text-left text-xs font-bold ${
+                    material.id === m.id
+                      ? "bg-sky-50 dark:bg-[#1C332E] border-sky-400 dark:border-[#0EB29A] text-sky-900 dark:text-[#F5FDFF]"
+                      : "bg-white dark:bg-[#101F23] border-slate-200 dark:border-[#294044] text-slate-600 dark:text-[#8C999A]"
+                  }`}
+                >
+                  {m.name}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1.5">
+              {[0.8, 1.2, 1.6, 2.0, 3.0].map((mm) => (
+                <button
+                  key={mm}
+                  type="button"
+                  onClick={() => {
+                    setThicknessMm(mm);
+                    localStorage.setItem("harmonix_thickness", String(mm));
+                    const nextModes = computeAllModes(material, mm, plateGeo.areaMm2, plateGeo.aspectRatio);
+                    setAllModes(nextModes);
+                    setFrequency(computeEigenfrequencyHz(activeMode.m, activeMode.n, material, mm, plateGeo.areaMm2, plateGeo.aspectRatio, 0, boundary, massRatio));
+                  }}
+                  className={`flex-1 py-1.5 rounded-xl border text-[11px] font-mono font-bold ${
+                    thicknessMm === mm
+                      ? "bg-sky-600 text-white border-sky-600 dark:bg-[#0EB29A] dark:text-[#0D191C]"
+                      : "bg-white dark:bg-[#101F23] border-slate-200 dark:border-[#294044] text-slate-600 dark:text-[#8C999A]"
+                  }`}
+                >
+                  {mm}mm
+                </button>
+              ))}
+            </div>
+          </ChamferedCard>
+        )}
+
+        {activeTab === "tuner" && (
+          <ChamferedCard className="p-3.5 space-y-2.5 pop-in">
+            <div className="flex items-center justify-between text-xs font-bold">
+              <span>{getUiCopy().common.cards.supportType} &amp; {getUiCopy().common.cards.addedWeight}</span>
+              <button
+                type="button"
+                onClick={() => router.push("/tuner")}
+                className="text-[11px] text-sky-600 dark:text-[#0EB29A]"
+              >
+                Full View ↗
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {(Object.keys(BOUNDARY_FACTORS) as BoundaryCondition[]).map((bc) => (
+                <button
+                  key={bc}
+                  type="button"
+                  onClick={() => {
+                    setBoundary(bc);
+                    localStorage.setItem("harmonix_boundary_condition", bc);
+                    setFrequency(computeEigenfrequencyHz(activeMode.m, activeMode.n, material, thicknessMm, plateGeo.areaMm2, plateGeo.aspectRatio, 0, bc, massRatio));
+                  }}
+                  className={`p-2 rounded-xl border text-left text-xs ${
+                    boundary === bc
+                      ? "bg-sky-50 dark:bg-[#1C332E] border-sky-400 dark:border-[#0EB29A] font-bold text-sky-900 dark:text-[#F5FDFF]"
+                      : "bg-white dark:bg-[#101F23] border-slate-200 dark:border-[#294044] text-slate-600 dark:text-[#8C999A]"
+                  }`}
+                >
+                  {BOUNDARY_FACTORS[bc].label}
+                </button>
+              ))}
+            </div>
+            <div className="grid grid-cols-4 gap-1.5">
+              {[
+                { mu: 0.0, label: getUiCopy().common.cards.bare },
+                { mu: 0.25, label: getUiCopy().common.cards.lightSmd },
+                { mu: 0.45, label: getUiCopy().common.cards.arduinoMcu },
+                { mu: 0.75, label: getUiCopy().common.cards.heavy },
+              ].map((p) => (
+                <button
+                  key={p.label}
+                  type="button"
+                  onClick={() => {
+                    setMassRatio(p.mu);
+                    localStorage.setItem("harmonix_mass_ratio", String(p.mu));
+                    setFrequency(computeEigenfrequencyHz(activeMode.m, activeMode.n, material, thicknessMm, plateGeo.areaMm2, plateGeo.aspectRatio, 0, boundary, p.mu));
+                  }}
+                  className={`py-1.5 px-1 rounded-xl border text-[10px] font-bold ${
+                    Math.abs(massRatio - p.mu) < 0.08
+                      ? "bg-sky-600 text-white border-sky-600 dark:bg-[#0EB29A] dark:text-[#0D191C]"
+                      : "bg-white dark:bg-[#101F23] border-slate-200 dark:border-[#294044] text-slate-600 dark:text-[#8C999A]"
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </ChamferedCard>
+        )}
+
+        {activeTab === "modes" && (
+          <ChamferedCard className="p-3.5 space-y-2 pop-in">
+            <div className="flex items-center justify-between text-xs font-bold">
+              <span>Vibration Shapes</span>
+              <button
+                type="button"
+                onClick={() => router.push("/modes")}
+                className="text-[11px] text-sky-600 dark:text-[#0EB29A]"
+              >
+                Full View ↗
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {allModes.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => {
+                    setFrequency(m.freqHz);
+                    setFreqSource("theoretical");
+                    scatterSandGrains();
+                  }}
+                  className={`p-2 rounded-xl border text-left text-xs ${
+                    activeMode.m === m.m && activeMode.n === m.n
+                      ? "bg-sky-50 dark:bg-[#1C332E] border-sky-400 dark:border-[#0EB29A] font-bold text-sky-900 dark:text-[#F5FDFF]"
+                      : "bg-white dark:bg-[#101F23] border-slate-200 dark:border-[#294044] text-slate-600 dark:text-[#8C999A]"
+                  }`}
+                >
+                  <div>{m.name} ({m.indices})</div>
+                  <div className="text-[10px] font-mono opacity-80">{m.freqHz} Hz · Q {m.qFactor}</div>
+                </button>
+              ))}
+            </div>
+          </ChamferedCard>
+        )}
+
+        {(activeTab === "safety" || activeTab === "stress") && (() => {
+          const standoffsNorm = getStoredStandoffs().map((s) => ({ nx: s.x / 360, ny: s.y / 360 }));
+          const mech = evalPlateMechanics(0.5, 0.5, activeMode.m, activeMode.n, material, thicknessMm, plateGeo.areaMm2, plateGeo.aspectRatio, standoffsNorm);
+          const yieldMpa = material.yieldStrengthMpa ?? 276;
+          const sf = (yieldMpa / Math.max(0.1, mech.vonMisesMpa)).toFixed(1);
+          return (
+            <ChamferedCard className="p-3.5 space-y-2 pop-in">
+              <div className="flex items-center justify-between text-xs font-bold">
+                <span>{activeTab === "safety" ? "Part Safety" : "Stress Map"}</span>
+                <button
+                  type="button"
+                  onClick={() => router.push(activeTab === "safety" ? "/safety" : "/stress")}
+                  className="text-[11px] text-sky-600 dark:text-[#0EB29A]"
+                >
+                  Full View ↗
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-2 text-xs font-mono">
+                <div className="p-2 rounded-xl bg-slate-50 dark:bg-[#101F23]">
+                  <span className="text-[9px] text-slate-500 block">{getUiCopy().common.cards.peakLoad}</span>
+                  <span className="font-bold">{mech.vonMisesMpa.toFixed(1)} MPa</span>
+                </div>
+                <div className="p-2 rounded-xl bg-slate-50 dark:bg-[#101F23]">
+                  <span className="text-[9px] text-slate-500 block">{getUiCopy().common.cards.safeLimit}</span>
+                  <span className="font-bold text-emerald-600 dark:text-[#4ADE80]">{yieldMpa.toFixed(0)} MPa</span>
+                </div>
+                <div className="p-2 rounded-xl bg-slate-50 dark:bg-[#101F23]">
+                  <span className="text-[9px] text-slate-500 block">{getUiCopy().common.cards.safetyFactor}</span>
+                  <span className="font-bold">{sf}x</span>
+                </div>
+              </div>
+              <div className="space-y-1">
+                <div className="flex justify-between text-[10px] font-mono text-slate-500 dark:text-[#8C999A]">
+                  <span>Load Utilization</span>
+                  <span>{Math.min(100, Math.round((mech.vonMisesMpa / yieldMpa) * 100))}%</span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-[#294044] overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${
+                      mech.vonMisesMpa / yieldMpa > 0.7 ? "bg-red-500" : "bg-emerald-500 dark:bg-[#4ADE80]"
+                    }`}
+                    style={{ width: `${Math.max(4, Math.min(100, Math.round((mech.vonMisesMpa / yieldMpa) * 100)))}%` }}
+                  />
+                </div>
+              </div>
+            </ChamferedCard>
+          );
+        })()}
+
+        {activeTab === "defects" && (() => {
+          const delta = Math.round(measuredTestHz - frequency);
+          const bad = Math.abs(delta) > 15;
+          return (
+            <ChamferedCard className="p-3.5 space-y-2 pop-in">
+              <div className="flex items-center justify-between text-xs font-bold">
+                <span>Health Check ({bad ? getUiCopy().common.cards.needsCheck : getUiCopy().common.cards.pass})</span>
+                <button
+                  type="button"
+                  onClick={() => router.push("/defects")}
+                  className="text-[11px] text-sky-600 dark:text-[#0EB29A]"
+                >
+                  Full View ↗
+                </button>
+              </div>
+              <div className="flex items-center justify-between text-xs font-mono">
+                <span>Expected: {frequency} Hz</span>
+                <span className={bad ? "text-red-600 font-bold" : "text-emerald-600 font-bold"}>
+                  Test: {measuredTestHz} Hz ({delta >= 0 ? `+${delta}` : delta} Hz)
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={isListeningTap}
+                onClick={() => void measureTapOnce()}
+                className="w-full py-2 px-3 rounded-xl bg-sky-50 dark:bg-[#1C332E] border border-sky-300 dark:border-[#0EB29A]/60 text-xs font-bold text-sky-800 dark:text-[#0EB29A] flex items-center justify-center gap-2"
+              >
+                <Mic className={`w-3.5 h-3.5 ${isListeningTap ? "animate-pulse" : ""}`} />
+                <span>{isListeningTap ? "Listening — Tap Board Now..." : "1-Tap Mic Health Check"}</span>
+              </button>
+              <input
+                type="range"
+                min={Math.max(100, frequency - 150)}
+                max={frequency + 150}
+                value={measuredTestHz}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setMeasuredTestHz(v);
+                  localStorage.setItem("harmonix_measured_freq", String(v));
+                }}
+                className="w-full accent-sky-600 h-2 rounded-lg cursor-pointer"
+              />
+            </ChamferedCard>
+          );
+        })()}
+
         <div className="pt-1 mt-auto">
           <HudButton
             variant="primary"
             size="lg"
             fullWidth
-            onClick={() => router.push("/tuner")}
+            onClick={() => router.push("/export")}
             className="flex items-center justify-center gap-2"
           >
-            <span>Next: Find Its Note</span>
+            <span>Next: {getUiCopy().common.cards.reportTitle}</span>
             <ArrowRight className="w-4 h-4" />
           </HudButton>
         </div>

@@ -115,7 +115,7 @@ export default function HarmonicModesPage() {
 
   return (
     <div className="min-h-screen flex flex-col">
-      <HudHeader title="Vibration Shapes" step="SCREEN 06 // 10" backHref="/tuner" />
+      <HudHeader title="Vibration Shapes" step="PHASE 2 // ANALYZE" backHref="/tuner" />
 
       <div className="p-4 space-y-4 flex-1 flex flex-col">
         <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-2xl brand-gradient-soft border border-sky-200 dark:border-[#0EB29A]/40 text-[12px] font-semibold text-sky-900 dark:text-[#F5FDFF]">

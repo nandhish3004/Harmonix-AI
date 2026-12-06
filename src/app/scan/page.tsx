@@ -4,27 +4,31 @@ import React, { useRef, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   Lock,
-  Unlock,
   RefreshCw,
   ArrowRight,
+  ArrowLeft,
   Sparkles,
   Upload,
   Eye,
   Video,
   X,
   Cpu,
+  FlipHorizontal2,
+  SwitchCamera,
+  Flashlight,
+  SlidersHorizontal,
+  Check,
 } from "lucide-react";
-import { HudHeader } from "@/components/ui/HudHeader";
 import { ChamferedCard } from "@/components/ui/ChamferedCard";
 import { HudButton } from "@/components/ui/HudButton";
 import { HudBadge } from "@/components/ui/HudBadge";
-import { Switch } from "@astryxdesign/core/Switch";
 import { useBoundaryDetection } from "@/hooks/useBoundaryDetection";
 import { detectBoardHF, segmentPlateBackend } from "@/utils/aiClient";
-import { preloadVisionModels } from "@/utils/browserHf";
+import { preloadVisionModels, onHfProgress } from "@/utils/browserHf";
 import { TestGuide } from "@/components/guide/TestGuide";
-import { useAutoAdvance } from "@/context/autopilot";
 import { speak } from "@/utils/voice";
+import { getUiCopy } from "@/utils/i18n";
+import { computeHomography, applyHomography } from "@/utils/physics";
 
 export default function WorkpieceScanPage() {
   const router = useRouter();
@@ -40,9 +44,16 @@ export default function WorkpieceScanPage() {
     cameraActive,
     cameraError,
     edgeConfidence,
+    sharpnessScore,
     aspectRatio,
     areaMm2,
     uploadedImageUrl,
+    isMirrored,
+    setMirrored,
+    torchSupported,
+    isTorchOn,
+    switchCamera,
+    toggleTorch,
     startVideoTracking,
     setAutoTracking,
     detectOnce,
@@ -63,24 +74,41 @@ export default function WorkpieceScanPage() {
   const [isAiRunning, setIsAiRunning] = useState<boolean>(false);
   const [guideOpen, setGuideOpen] = useState<boolean>(false);
   const [aiEngine, setAiEngine] = useState<string>("On-device CV");
+  const [aiConfirmed, setAiConfirmed] = useState<boolean>(false);
+  const [calLengthMm, setCalLengthMm] = useState<string>("");
+  const [calWidthMm, setCalWidthMm] = useState<string>("");
+  const [onnxProgress, setOnnxProgress] = useState<{ pct: number | null; label?: string }>({ pct: null });
+  const [showCalibration, setShowCalibration] = useState<boolean>(false);
+  const [reviewThumbUrl, setReviewThumbUrl] = useState<string | null>(null);
+  const [autoCapturePct, setAutoCapturePct] = useState<number>(0);
+  const [captureFlash, setCaptureFlash] = useState<boolean>(false);
+  const [enhanceCrop, setEnhanceCrop] = useState<boolean>(true);
   const autoDetectedRef = useRef<boolean>(false);
   const previewImgRef = useRef<HTMLImageElement | null>(null);
+  const isMirroredRef = useRef<boolean>(isMirrored);
+  useEffect(() => {
+    isMirroredRef.current = isMirrored;
+  }, [isMirrored]);
 
-  /** Save a small crop of the scanned board so the next screen can guess the material from its colour. */
-  const saveThumbnail = (cw: number, ch: number) => {
+  const triggerCaptureFeedback = () => {
+    setCaptureFlash(true);
+    setTimeout(() => setCaptureFlash(false), 240);
+    if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+      navigator.vibrate(18);
+    }
+  };
+
+  /** Bilinear perspective-warp of P1–P4 quad into a crisp rectangular preview (Adobe Scan style). */
+  const saveThumbnail = (
+    cw: number,
+    ch: number,
+    crispOverride?: boolean,
+    coordsOverride?: { x: number; y: number }[]
+  ) => {
     try {
-      const c = document.createElement("canvas");
-      c.width = 96;
-      c.height = 96;
-      const ctx = c.getContext("2d");
-      if (!ctx) return;
-      const xs = polygonCoords.map((p) => p.x);
-      const ys = polygonCoords.map((p) => p.y);
-      const bx = Math.max(0, Math.min(...xs));
-      const by = Math.max(0, Math.min(...ys));
-      const bw = Math.max(20, Math.min(cw, Math.max(...xs)) - bx);
-      const bh = Math.max(20, Math.min(ch, Math.max(...ys)) - by);
-
+      const applyCrisp = crispOverride ?? enhanceCrop;
+      const activePoly = coordsOverride ?? polygonCoords;
+      const mirroredNow = isMirroredRef.current;
       let src: CanvasImageSource | null = null;
       let sw = 0;
       let sh = 0;
@@ -93,9 +121,8 @@ export default function WorkpieceScanPage() {
         sw = videoRef.current.videoWidth;
         sh = videoRef.current.videoHeight;
       }
-      if (!src || sw === 0 || sh === 0) return;
+      if (!src || sw === 0 || sh === 0 || activePoly.length !== 4) return;
 
-      // map container (object-cover) coordinates back to source pixels
       const srcRatio = sw / sh;
       const dstRatio = cw / ch;
       let cropX = 0;
@@ -109,9 +136,112 @@ export default function WorkpieceScanPage() {
         cropH = sw / dstRatio;
         cropY = (sh - cropH) / 2;
       }
-      const k = cropW / cw;
-      ctx.drawImage(src, cropX + bx * k, cropY + by * k, bw * k, bh * k, 0, 0, 96, 96);
-      localStorage.setItem("harmonix_scan_thumb", c.toDataURL("image/jpeg", 0.8));
+
+      // Draw normalized viewport frame onto an offscreen canvas first so homography sampling is 1:1
+      const vW = Math.max(120, Math.round(cw));
+      const vH = Math.max(120, Math.round(ch));
+      const viewCanvas = document.createElement("canvas");
+      viewCanvas.width = vW;
+      viewCanvas.height = vH;
+      const vCtx = viewCanvas.getContext("2d");
+      if (!vCtx) return;
+      if (mirroredNow && !uploadedImageUrl) {
+        vCtx.save();
+        vCtx.translate(vW, 0);
+        vCtx.scale(-1, 1);
+        vCtx.drawImage(src, cropX, cropY, cropW, cropH, 0, 0, vW, vH);
+        vCtx.restore();
+      } else {
+        vCtx.drawImage(src, cropX, cropY, cropW, cropH, 0, 0, vW, vH);
+      }
+
+      const srcImg = vCtx.getImageData(0, 0, vW, vH);
+      const outW = 240;
+      const outH = Math.max(120, Math.min(280, Math.round(outW / Math.max(0.5, aspectRatio))));
+      const outCanvas = document.createElement("canvas");
+      outCanvas.width = outW;
+      outCanvas.height = outH;
+      const outCtx = outCanvas.getContext("2d");
+      if (!outCtx) return;
+
+      const H = computeHomography(activePoly);
+      const outImg = outCtx.createImageData(outW, outH);
+      const sd = srcImg.data;
+      const od = outImg.data;
+
+      for (let y = 0; y < outH; y++) {
+        const v = (y + 0.5) / outH;
+        for (let x = 0; x < outW; x++) {
+          const u = (x + 0.5) / outW;
+          const pt = applyHomography(H, u, v);
+          const fx = Math.max(0, Math.min(vW - 1.001, pt.x));
+          const fy = Math.max(0, Math.min(vH - 1.001, pt.y));
+          const x0 = Math.floor(fx);
+          const y0 = Math.floor(fy);
+          const dx = fx - x0;
+          const dy = fy - y0;
+          const w00 = (1 - dx) * (1 - dy);
+          const w10 = dx * (1 - dy);
+          const w01 = (1 - dx) * dy;
+          const w11 = dx * dy;
+          const i00 = (y0 * vW + x0) * 4;
+          const i10 = i00 + 4;
+          const i01 = i00 + vW * 4;
+          const i11 = i01 + 4;
+
+          let r = sd[i00] * w00 + sd[i10] * w10 + sd[i01] * w01 + sd[i11] * w11;
+          let g = sd[i00 + 1] * w00 + sd[i10 + 1] * w10 + sd[i01 + 1] * w01 + sd[i11 + 1] * w11;
+          let b = sd[i00 + 2] * w00 + sd[i10 + 2] * w10 + sd[i01 + 2] * w01 + sd[i11 + 2] * w11;
+
+          const di = (y * outW + x) * 4;
+          od[di] = r;
+          od[di + 1] = g;
+          od[di + 2] = b;
+          od[di + 3] = 255;
+        }
+      }
+      if (applyCrisp) {
+        // Local illumination normalization (shadow-removal) + crisp contrast stretch
+        const gridW = 12;
+        const gridH = 12;
+        const cellL = new Float32Array(gridW * gridH);
+        const cellN = new Uint32Array(gridW * gridH);
+        let globalSum = 0;
+        let globalCount = 0;
+        for (let y = 0; y < outH; y++) {
+          const gy = Math.min(gridH - 1, Math.floor((y / outH) * gridH));
+          for (let x = 0; x < outW; x++) {
+            const gx = Math.min(gridW - 1, Math.floor((x / outW) * gridW));
+            const di = (y * outW + x) * 4;
+            const lum = 0.299 * od[di] + 0.587 * od[di + 1] + 0.114 * od[di + 2];
+            cellL[gy * gridW + gx] += lum;
+            cellN[gy * gridW + gx]++;
+            globalSum += lum;
+            globalCount++;
+          }
+        }
+        const globalMean = Math.max(40, globalSum / Math.max(1, globalCount));
+        for (let k = 0; k < gridW * gridH; k++) {
+          cellL[k] = cellN[k] > 0 ? cellL[k] / cellN[k] : globalMean;
+        }
+        for (let y = 0; y < outH; y++) {
+          const gy = Math.min(gridH - 1, Math.floor((y / outH) * gridH));
+          for (let x = 0; x < outW; x++) {
+            const gx = Math.min(gridW - 1, Math.floor((x / outW) * gridW));
+            const localMean = Math.max(28, cellL[gy * gridW + gx]);
+            const gain = Math.max(0.65, Math.min(1.65, 0.55 + 0.45 * (globalMean / localMean)));
+            const di = (y * outW + x) * 4;
+            for (let c = 0; c < 3; c++) {
+              const v = od[di + c] * gain;
+              od[di + c] = Math.max(0, Math.min(255, (v - 128) * 1.18 + 132));
+            }
+          }
+        }
+      }
+      outCtx.putImageData(outImg, 0, 0);
+      const url = outCanvas.toDataURL("image/jpeg", 0.88);
+      setReviewThumbUrl(url);
+      localStorage.setItem("harmonix_scan_thumb", url);
     } catch {
       // thumbnail is optional
     }
@@ -119,6 +249,12 @@ export default function WorkpieceScanPage() {
 
   useEffect(() => {
     preloadVisionModels();
+    const unsub = onHfProgress((pct, label) => {
+      setOnnxProgress({ pct, label });
+    });
+    return () => {
+      unsub();
+    };
   }, []);
 
   useEffect(() => {
@@ -141,17 +277,16 @@ export default function WorkpieceScanPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cameraError, cameraActive, uploadedImageUrl, guideOpen]);
 
-  // Automation 0: once the guide is closed and a real board (confidence >= 75) or uploaded photo is present, identify it automatically
+  // Automation 0: periodically run DocAligner + DINOv2 backend segmentation while camera is active & unlocked
   useEffect(() => {
-    if (guideOpen || !(uploadedImageUrl || (cameraActive && edgeConfidence >= 75))) return;
+    if (guideOpen || isLocked || aiConfirmed || isAiRunning) return;
+    if (!(uploadedImageUrl || cameraActive)) return;
     const t = setTimeout(() => {
-      if (autoDetectedRef.current) return;
-      autoDetectedRef.current = true;
       void handleAutoSegment();
-    }, 1200);
+    }, 400);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [guideOpen, cameraActive, uploadedImageUrl, edgeConfidence]);
+  }, [guideOpen, isLocked, aiConfirmed, isAiRunning, cameraActive, uploadedImageUrl]);
 
   const cw = containerRef.current?.clientWidth || 360;
   const ch = containerRef.current?.clientHeight || 380;
@@ -183,13 +318,22 @@ export default function WorkpieceScanPage() {
     const parallelOk =
       Math.max(topW, botW) > 20 &&
       Math.max(leftH, rightH) > 20 &&
-      Math.abs(topW - botW) / Math.max(topW, botW) < 0.18 &&
-      Math.abs(leftH - rightH) / Math.max(leftH, rightH) < 0.18;
+      Math.abs(topW - botW) / Math.max(topW, botW) < 0.38 &&
+      Math.abs(leftH - rightH) / Math.max(leftH, rightH) < 0.38;
 
     const edgeTouches = polygonCoords.filter(
       (p) => p.x <= 12 || p.x >= cw - 12 || p.y <= 12 || p.y >= ch - 12
     ).length;
 
+    if (cameraActive && !uploadedImageUrl && sharpnessScore > 0 && sharpnessScore < 14) {
+      return {
+        status: "low-conf" as const,
+        label: "BLURRY FRAME — HOLD STEADY",
+        detail: "Hold phone steady for sharp board edges before locking.",
+        canLock: false,
+        areaPct,
+      };
+    }
     if (edgeConfidence < 50) {
       return {
         status: "low-conf" as const,
@@ -208,7 +352,7 @@ export default function WorkpieceScanPage() {
         areaPct,
       };
     }
-    if (areaRatio > 0.78 || edgeTouches >= 3) {
+    if (areaRatio > 0.72 || edgeTouches >= 3 || (edgeTouches >= 2 && areaRatio > 0.6)) {
       return {
         status: "too-close" as const,
         label: `TOO CLOSE (${areaPct}% FRAME) — MOVE BACK`,
@@ -244,26 +388,53 @@ export default function WorkpieceScanPage() {
     };
   })();
 
-  // Autopilot: once locked, continue to the next screen automatically
-  useAutoAdvance(isLocked && !guideOpen, 2200, () => handleConfirmAndProceed());
+  // Keep post-capture review sheet open so user can inspect the warped crop, toggle Crisp, or Retake
 
   // Automation 2b: for photos/sample boards, lock automatically only when framing + confidence pass
   useEffect(() => {
     if (!uploadedImageUrl || isLocked || !framing.canLock || edgeConfidence < 78) return;
     const t = setTimeout(() => {
+      const cRect = containerRef.current?.getBoundingClientRect();
+      if (cRect) saveThumbnail(cRect.width, cRect.height);
       lockBoundary();
-      setScanMessage("AI outlined your board at good distance. Tap Continue — or Unlock to adjust.");
+      setScanMessage("AI outlined your board. Review scan below or tap Inspect Live.");
     }, 1500);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [uploadedImageUrl, edgeConfidence, isLocked, framing.canLock]);
 
-  // Automation 2: auto-lock only when distance/framing is valid, confidence >= 84, and quad stays steady
+  // Automation 2: Adobe Scan auto-capture countdown when framing & sharpness stay steady
   const lastPolyRef = useRef<{ x: number; y: number }[] | null>(null);
   const stableCountRef = useRef<number>(0);
   useEffect(() => {
-    if (isLocked || !framing.canLock || edgeConfidence < 84 || activePinIndex !== null) {
+    const minAutoConf = aiConfirmed ? 76 : 84;
+    const isQuadConvex =
+      polygonCoords.length === 4 &&
+      (() => {
+        let pos = 0;
+        let neg = 0;
+        for (let i = 0; i < 4; i++) {
+          const p0 = polygonCoords[i];
+          const p1 = polygonCoords[(i + 1) % 4];
+          const p2 = polygonCoords[(i + 2) % 4];
+          const cross = (p1.x - p0.x) * (p2.y - p1.y) - (p1.y - p0.y) * (p2.x - p1.x);
+          if (cross > 1) pos++;
+          else if (cross < -1) neg++;
+        }
+        return pos === 4 || neg === 4;
+      })();
+    const sharpEnough = !cameraActive || sharpnessScore >= 8;
+    if (
+      isLocked ||
+      !framing.canLock ||
+      !isQuadConvex ||
+      !sharpEnough ||
+      edgeConfidence < minAutoConf ||
+      activePinIndex !== null ||
+      (!aiConfirmed && !isAutoTracking)
+    ) {
       stableCountRef.current = 0;
+      setAutoCapturePct(0);
       lastPolyRef.current = polygonCoords;
       return;
     }
@@ -273,13 +444,18 @@ export default function WorkpieceScanPage() {
         (m, p, i) => Math.max(m, Math.hypot(p.x - prev[i].x, p.y - prev[i].y)),
         0
       );
-      stableCountRef.current = maxDelta < 4 ? stableCountRef.current + 1 : 0;
+      stableCountRef.current = maxDelta < 4.5 ? stableCountRef.current + 1 : 0;
     }
     lastPolyRef.current = polygonCoords;
-    if (stableCountRef.current >= 22) {
+    setAutoCapturePct(Math.min(100, Math.round((stableCountRef.current / 18) * 100)));
+    if (stableCountRef.current >= 18) {
+      const cRect = containerRef.current?.getBoundingClientRect();
+      if (cRect) saveThumbnail(cRect.width, cRect.height);
       lockBoundary();
+      triggerCaptureFeedback();
       stableCountRef.current = 0;
-      setScanMessage("AI locked onto your board automatically. Tap Continue!");
+      setAutoCapturePct(0);
+      setScanMessage("Auto-captured! Review perspective crop below.");
       void speak("Board locked.", { interrupt: false });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -358,7 +534,15 @@ export default function WorkpieceScanPage() {
               cropH = sw / dstRatio;
               sy = (sh - cropH) / 2;
             }
-            sCtx.drawImage(src, sx, sy, cropW, cropH, 0, 0, cw * S, ch * S);
+            if (isMirroredRef.current && !uploadedImageUrl) {
+              sCtx.save();
+              sCtx.translate(cw * S, 0);
+              sCtx.scale(-1, 1);
+              sCtx.drawImage(src, sx, sy, cropW, cropH, 0, 0, cw * S, ch * S);
+              sCtx.restore();
+            } else {
+              sCtx.drawImage(src, sx, sy, cropW, cropH, 0, 0, cw * S, ch * S);
+            }
 
             // Compact <=256x256 full-frame blob for fast Hugging Face YOLOS-Tiny inference
             const fullScale = Math.min(1, 256 / Math.max(cw, ch));
@@ -411,30 +595,35 @@ export default function WorkpieceScanPage() {
             }
 
             if (fullBlob) {
-              // 1. Try our Production DocAligner (FastViT-SA24 ONNX) + DINOv2 + Intelligent Scene Critic
-              const seg = await segmentPlateBackend(fullBlob, cw, ch);
-              if (seg && seg.confidence >= 48) {
-                setCornersFromAi(seg.corners);
-                setAiEngine(seg.model || "DocAligner + Scene Critic");
-                // Still run MobileViT material classifier on the segmented crop if available
-                const detMat = await detectBoardHF(fullBlob, cropBlob);
-                if (typeof window !== "undefined" && detMat?.materialId) {
-                  localStorage.setItem("harmonix_hf_material", detMat.materialId);
-                  localStorage.setItem("harmonix_hf_material_label", detMat.label);
+              // 1. Only use backend segmentation if Vercel's primary Sobel+Otsu OBB (SOBEL QUAD FIT) did not snap
+              if (!snapped) {
+                const seg = await segmentPlateBackend(fullBlob, cw, ch);
+                if (seg && seg.confidence >= 48) {
+                  setCornersFromAi(seg.corners, seg.confidence);
+                  setAiEngine(seg.model || "DocAligner + Scene Critic");
+                  const detMat = await detectBoardHF(fullBlob, cropBlob);
+                  if (typeof window !== "undefined" && detMat?.materialId) {
+                    localStorage.setItem("harmonix_hf_material", detMat.materialId);
+                    localStorage.setItem("harmonix_hf_material_label", detMat.label);
+                  }
+                  if (seg.can_lock === false) {
+                    setAiConfirmed(false);
+                    setScanMessage(seg.reasoning || "No workpiece detected — place board in frame.");
+                  } else {
+                    setAiConfirmed(true);
+                    saveThumbnail(cw, ch, undefined, seg.corners);
+                    lockBoundary();
+                    setScanMessage(
+                      seg.reasoning || `AI locked workpiece (${seg.confidence}% confidence).`
+                    );
+                    void speak("I found your board.", { interrupt: false });
+                  }
+                  setTimeout(() => setScanMessage(null), 4500);
+                  return;
                 }
-                if (seg.can_lock === false) {
-                  setScanMessage(seg.reasoning || "Reframe board for a cleaner lock.");
-                } else {
-                  setScanMessage(
-                    seg.reasoning || `AI locked workpiece (${seg.confidence}% confidence).`
-                  );
-                  void speak("I found your board.", { interrupt: false });
-                }
-                setTimeout(() => setScanMessage(null), 4500);
-                return;
               }
 
-              // 2. Offline fallback: trust browser Sobel+Otsu OBB; only use YOLOS box if OBB failed
+              // 2. Vercel primary path: trust browser Sobel+Otsu OBB (SOBEL QUAD FIT); use MobileViT for material classification
               const det = await detectBoardHF(fullBlob, snapped ? cropBlob : undefined);
               if (det && (snapped || det.boxNorm || det.box)) {
                 let validObjectFound = snapped;
@@ -443,25 +632,10 @@ export default function WorkpieceScanPage() {
                   if (roiSnapped) {
                     validObjectFound = true;
                   }
-                } else if (!snapped && det.box) {
-                  const kx = cw / fullCanvas.width;
-                  const ky = ch / fullCanvas.height;
-                  const x0 = Math.max(8, Math.round(det.box.xmin * kx));
-                  const y0 = Math.max(8, Math.round(det.box.ymin * ky));
-                  const x1 = Math.min(cw - 8, Math.round(det.box.xmax * kx));
-                  const y1 = Math.min(ch - 8, Math.round(det.box.ymax * ky));
-                  if (x1 - x0 > 40 && y1 - y0 > 40 && x1 - x0 < cw * 0.85 && y1 - y0 < ch * 0.85) {
-                    setCornersFromAi([
-                      { x: x0, y: y0, label: "P1" },
-                      { x: x1, y: y0, label: "P2" },
-                      { x: x1, y: y1, label: "P3" },
-                      { x: x0, y: y1, label: "P4" },
-                    ]);
-                    validObjectFound = true;
-                  }
                 }
 
                 if (validObjectFound) {
+                  setAiConfirmed(det.score >= 0.25);
                   if (typeof window !== "undefined" && det.materialId) {
                     localStorage.setItem("harmonix_hf_material", det.materialId);
                     localStorage.setItem("harmonix_hf_material_label", det.label);
@@ -556,6 +730,7 @@ export default function WorkpieceScanPage() {
     c.toBlob((blob) => {
       if (blob) {
         const file = new File([blob], "sample-pcb.png", { type: "image/png" });
+        setAiConfirmed(true);
         processImageFile(file);
         setScanMessage("Sample FR4 PCB loaded — Sobel CV extracted P1–P4 automatically.");
         setTimeout(() => setScanMessage(null), 3500);
@@ -576,12 +751,20 @@ export default function WorkpieceScanPage() {
     e.target.value = "";
   };
 
-  const handleConfirmAndProceed = () => {
+  const handleConfirmAndProceed = (nextPath = "/material") => {
+    const parsedL = Number(calLengthMm);
+    const parsedW = Number(calWidthMm);
+    const hasCal = Number.isFinite(parsedL) && parsedL >= 10 && Number.isFinite(parsedW) && parsedW >= 10;
+    const finalAreaMm2 = hasCal ? Math.round(parsedL * parsedW) : areaMm2;
+    const finalAspect = hasCal
+      ? Number((Math.max(parsedL, parsedW) / Math.min(parsedL, parsedW)).toFixed(3))
+      : aspectRatio;
+
     lockBoundary();
     if (typeof window !== "undefined") {
       localStorage.setItem("harmonix_boundary", JSON.stringify(polygonCoords));
-      localStorage.setItem("harmonix_plate_area", String(areaMm2));
-      localStorage.setItem("harmonix_aspect_ratio", String(aspectRatio));
+      localStorage.setItem("harmonix_plate_area", String(finalAreaMm2));
+      localStorage.setItem("harmonix_aspect_ratio", String(finalAspect));
       const cRect = containerRef.current?.getBoundingClientRect();
       if (cRect && cRect.width > 0 && cRect.height > 0) {
         // Normalised outline + frame aspect so the AR view can overlay it exactly where it was scanned
@@ -593,26 +776,19 @@ export default function WorkpieceScanPage() {
         saveThumbnail(cRect.width, cRect.height);
       }
     }
-    router.push("/material");
+    router.push(nextPath);
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-[#0D191C] flex flex-col select-none transition-colors duration-200">
-      <HudHeader
-        title="Scan Your Board"
-        step="SCREEN 02 // 10"
-        subtitle="Point at your board — AI finds the edges automatically."
-        backHref="/setup"
-      />
-
-      <div className="p-4 space-y-3 flex-1 flex flex-col">
-        {/* AR Viewport Frame */}
+    <div className="h-[100dvh] bg-[#070E11] flex flex-col select-none overflow-hidden">
+      <div className="flex-1 flex flex-col max-w-[540px] w-full mx-auto relative">
+        {/* Adobe Scan-style True Edge-to-Edge Fullscreen Viewfinder */}
         <div
           ref={containerRef}
           onPointerMove={handleContainerPointerMove}
           onPointerUp={handlePointerUp}
           onPointerLeave={handlePointerUp}
-          className="relative w-full h-[380px] bg-slate-200 dark:bg-[#101F23] rounded-[16px] border border-slate-300 dark:border-[#294044] overflow-hidden flex items-center justify-center cursor-crosshair touch-none shadow-sm"
+          className="relative flex-1 w-full bg-[#070E11] overflow-hidden flex items-center justify-center cursor-crosshair touch-none"
         >
           {/* Live camera stream */}
           <video
@@ -620,6 +796,8 @@ export default function WorkpieceScanPage() {
             playsInline
             muted
             className={`absolute inset-0 w-full h-full object-cover ${
+              isMirrored && !uploadedImageUrl ? "scale-x-[-1]" : ""
+            } ${
               uploadedImageUrl ? "hidden" : cameraActive ? "opacity-90" : "opacity-20"
             }`}
           />
@@ -650,10 +828,12 @@ export default function WorkpieceScanPage() {
             <div className="z-10 text-center px-6 py-3 bg-white/90 dark:bg-[#0D191C]/90 rounded-[12px] border border-slate-300 dark:border-[#294044] max-w-[260px] shadow-sm">
               <Video className="w-5 h-5 text-sky-600 dark:text-[#0EB29A] mx-auto mb-1" />
               <div className="text-[11px] font-mono font-bold text-slate-900 dark:text-[#F5FDFF]">
-                {cameraError ? "CAMERA UNAVAILABLE" : "INITIALIZING OPTICS..."}
+                {cameraError ? "CAMERA PERMISSION NEEDED" : "INITIALIZING OPTICS..."}
               </div>
-              <p className="text-[10px] font-mono text-slate-500 dark:text-[#8C999A] mt-0.5">
-                Upload a PCB/plate photo below or drag P1–P4 manually.
+              <p className="text-[10px] font-mono text-slate-500 dark:text-[#8C999A] mt-0.5 leading-relaxed">
+                {cameraError
+                  ? "Allow Camera access in browser or Android App Settings, or upload a photo below."
+                  : "Upload a PCB/plate photo below or drag P1–P4 manually."}
               </p>
             </div>
           )}
@@ -662,10 +842,25 @@ export default function WorkpieceScanPage() {
           <svg className="absolute inset-0 w-full h-full pointer-events-none">
             <defs>
               <linearGradient id="arScanGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stopColor={isLocked ? "#4ADE80" : "#0284C7"} stopOpacity="0.22" />
-                <stop offset="100%" stopColor={isLocked ? "#0EB29A" : "#38BDF8"} stopOpacity="0.06" />
+                <stop offset="0%" stopColor={isLocked ? "#4ADE80" : "#0284C7"} stopOpacity="0.16" />
+                <stop offset="100%" stopColor={isLocked ? "#0EB29A" : "#38BDF8"} stopOpacity="0.04" />
               </linearGradient>
+              <mask id="boardCutout">
+                <rect x="0" y="0" width="100%" height="100%" fill="white" />
+                <polygon points={polygonCoords.map((p) => `${p.x},${p.y}`).join(" ")} fill="black" />
+              </mask>
             </defs>
+            {/* Adobe Scan Spotlight Mask: only dims outside P1-P4 once a board is detected or locked */}
+            {(edgeConfidence > 0 || isLocked || Boolean(uploadedImageUrl)) && (
+              <rect
+                x="0"
+                y="0"
+                width="100%"
+                height="100%"
+                fill="rgba(7, 14, 17, 0.48)"
+                mask="url(#boardCutout)"
+              />
+            )}
             <polygon
               points={polygonCoords.map((p) => `${p.x},${p.y}`).join(" ")}
               fill="url(#arScanGrad)"
@@ -706,7 +901,19 @@ export default function WorkpieceScanPage() {
             })}
           </svg>
 
-          {/* Compact Precision Corner Handles */}
+          {/* Adobe Scan Vertical Laser Sweep during AI processing / Auto-capture */}
+          {!isLocked && (isAiRunning || autoCapturePct > 0) && (
+            <div className="absolute inset-0 pointer-events-none overflow-hidden z-10">
+              <div className="w-full h-14 bg-gradient-to-b from-transparent via-sky-400/35 to-emerald-400/55 border-b-2 border-sky-300 shadow-[0_0_20px_rgba(56,189,248,0.65)] animate-adobe-sweep" />
+            </div>
+          )}
+
+          {/* Camera Shutter Flash on Lock */}
+          {captureFlash && (
+            <div className="absolute inset-0 bg-white pointer-events-none z-40 animate-shutter-flash" />
+          )}
+
+          {/* Mobile-Friendly 44px Touch Handles + Offset Finger Alignment Loupe */}
           {polygonCoords.map((pt, idx) => (
             <div
               key={idx}
@@ -716,82 +923,158 @@ export default function WorkpieceScanPage() {
                 top: `${pt.y}px`,
                 transform: "translate(-50%, -50%)",
               }}
-              className={`absolute w-6 h-6 rounded-full flex items-center justify-center font-mono text-[9px] font-extrabold cursor-grab active:cursor-grabbing transition-transform ring-2 ring-white/80 dark:ring-[#0D191C]/80 ${
-                activePinIndex === idx ? "scale-125 z-30" : "z-20"
-              } ${
-                isLocked
-                  ? "bg-emerald-600 text-white shadow-md dark:bg-[#4ADE80] dark:text-[#0D191C]"
-                  : "bg-sky-600 text-white shadow-md dark:bg-[#0EB29A] dark:text-[#0D191C]"
+              className={`absolute w-11 h-11 flex items-center justify-center cursor-grab active:cursor-grabbing touch-none ${
+                activePinIndex === idx ? "z-30" : "z-20"
               }`}
             >
-              P{idx + 1}
+              {activePinIndex === idx && (
+                <div className="absolute -top-9 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-full bg-slate-900/90 text-white text-[9px] font-mono font-bold whitespace-nowrap border border-sky-400 shadow-lg pointer-events-none">
+                  + P{idx + 1} ({Math.round(pt.x)},{Math.round(pt.y)})
+                </div>
+              )}
+              <span
+                className={`w-6 h-6 rounded-full flex items-center justify-center font-mono text-[9px] font-extrabold transition-transform ring-2 ring-white/85 dark:ring-[#0D191C]/85 ${
+                  activePinIndex === idx ? "scale-125" : ""
+                } ${
+                  isLocked
+                    ? "bg-emerald-600 text-white shadow-md dark:bg-[#4ADE80] dark:text-[#0D191C]"
+                    : "bg-sky-600 text-white shadow-md dark:bg-[#0EB29A] dark:text-[#0D191C]"
+                }`}
+              >
+                P{idx + 1}
+              </span>
             </div>
           ))}
 
-          {/* Top Bar: Non-overlapping Status Pill + Viewport Controls */}
-          <div className="absolute top-2.5 inset-x-2.5 flex items-center justify-between gap-2 z-20 pointer-events-none">
-            <HudBadge
-              variant={
-                isLocked
-                  ? "safe"
-                  : uploadedImageUrl || (cameraActive && edgeConfidence > 0)
-                  ? "teal"
-                  : "warning"
-              }
-              dot
-              className="max-w-[70%] truncate backdrop-blur-md"
-            >
-              {isLocked
-                ? `LOCKED • ${edgeConfidence}%`
-                : uploadedImageUrl
-                ? `IMAGE CV • ${edgeConfidence}%`
-                : cameraActive
-                ? edgeConfidence === 0
-                  ? "AIM AT BOARD"
-                  : isAutoTracking
-                  ? `AI TRACKING • ${edgeConfidence}%`
-                  : "MANUAL PINS"
-                : "MANUAL MODE"}
-            </HudBadge>
+          {/* Top Bar: Floating Back + Status Pill + Viewport Controls */}
+          <div className="absolute top-3 inset-x-3 flex items-center justify-between gap-2 z-20 pointer-events-none">
+            <div className="flex items-center gap-1.5 min-w-0 pointer-events-auto">
+              <button
+                type="button"
+                onClick={() => router.push("/setup")}
+                className="w-10 h-10 flex items-center justify-center rounded-full bg-black/55 backdrop-blur-md border border-white/20 text-white shrink-0"
+                title="Back to Setup"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+              <HudBadge
+                variant={
+                  isLocked
+                    ? "safe"
+                    : uploadedImageUrl || (cameraActive && edgeConfidence > 0)
+                    ? "teal"
+                    : "warning"
+                }
+                dot
+                className="max-w-[160px] truncate backdrop-blur-md"
+              >
+                {isLocked
+                  ? `LOCKED • ${edgeConfidence}%`
+                  : uploadedImageUrl
+                  ? `IMAGE CV • ${edgeConfidence}%`
+                  : cameraActive
+                  ? edgeConfidence === 0
+                    ? "AIM AT BOARD"
+                    : isAutoTracking
+                    ? `AI TRACKING • ${edgeConfidence}%`
+                    : "MANUAL PINS"
+                  : "MANUAL MODE"}
+              </HudBadge>
+            </div>
 
             <div className="flex items-center gap-1.5 pointer-events-auto">
               <button
                 type="button"
                 onClick={() => setShowEdgeOverlay((v) => !v)}
-                className={`w-8 h-8 flex items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
+                className={`w-10 h-10 flex items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
                   showEdgeOverlay
                     ? "bg-sky-600/90 border-sky-400 text-white dark:bg-[#0EB29A]/90 dark:border-[#0EB29A] dark:text-[#0D191C]"
                     : "bg-white/85 dark:bg-[#0D191C]/85 border-slate-300 dark:border-[#294044] text-slate-700 dark:text-[#8C999A]"
                 }`}
-                title="Toggle Sobel Edge Overlay"
+                title="Toggle Edge Overlay"
               >
-                <Eye className="w-3.5 h-3.5" />
+                <Eye className="w-4 h-4" />
               </button>
+              {cameraActive && !uploadedImageUrl && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void switchCamera()}
+                    className="w-10 h-10 flex items-center justify-center rounded-full border backdrop-blur-md transition-colors bg-white/85 dark:bg-[#0D191C]/85 border-slate-300 dark:border-[#294044] text-slate-700 dark:text-[#F5FDFF]"
+                    title="Switch Front / Back Camera"
+                  >
+                    <SwitchCamera className="w-4 h-4" />
+                  </button>
+                  {torchSupported && (
+                    <button
+                      type="button"
+                      onClick={() => void toggleTorch()}
+                      className={`w-10 h-10 flex items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
+                        isTorchOn
+                          ? "bg-amber-500/90 border-amber-400 text-white"
+                          : "bg-white/85 dark:bg-[#0D191C]/85 border-slate-300 dark:border-[#294044] text-slate-700 dark:text-[#8C999A]"
+                      }`}
+                      title="Toggle Flashlight"
+                    >
+                      <Flashlight className="w-4 h-4" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setMirrored(!isMirrored)}
+                    className={`w-10 h-10 flex items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
+                      isMirrored
+                        ? "bg-sky-600/90 border-sky-400 text-white dark:bg-[#0EB29A]/90 dark:border-[#0EB29A] dark:text-[#0D191C]"
+                        : "bg-white/85 dark:bg-[#0D191C]/85 border-slate-300 dark:border-[#294044] text-slate-700 dark:text-[#8C999A]"
+                    }`}
+                    title="Mirror Webcam"
+                  >
+                    <FlipHorizontal2 className="w-4 h-4" />
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={resetDefaultBoundary}
-                className="w-8 h-8 flex items-center justify-center rounded-full bg-white/85 dark:bg-[#0D191C]/85 backdrop-blur-md border border-slate-300 dark:border-[#294044] text-slate-700 dark:text-[#F5FDFF]"
+                className="w-10 h-10 flex items-center justify-center rounded-full bg-white/85 dark:bg-[#0D191C]/85 backdrop-blur-md border border-slate-300 dark:border-[#294044] text-slate-700 dark:text-[#F5FDFF]"
                 title="Reset Pins"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
+                <RefreshCw className="w-4 h-4" />
               </button>
               {uploadedImageUrl && (
                 <button
                   type="button"
                   onClick={clearUploadedImage}
-                  className="w-8 h-8 flex items-center justify-center rounded-full bg-white/85 dark:bg-[#0D191C]/85 backdrop-blur-md border border-slate-300 dark:border-[#294044] text-slate-700 dark:text-[#F5FDFF]"
+                  className="w-10 h-10 flex items-center justify-center rounded-full bg-white/85 dark:bg-[#0D191C]/85 backdrop-blur-md border border-slate-300 dark:border-[#294044] text-slate-700 dark:text-[#F5FDFF]"
                   title="Clear Photo"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <X className="w-4 h-4" />
                 </button>
               )}
             </div>
           </div>
 
-          {/* Bottom-Left Geometry Readout (never overlaps P1) */}
-          <div className="absolute bottom-2.5 left-2.5 z-20 pointer-events-none bg-white/90 dark:bg-[#0D191C]/90 backdrop-blur-md px-2.5 py-1 rounded-full border border-slate-200 dark:border-[#294044] text-[10px] font-mono text-slate-600 dark:text-[#8C999A] shadow-xs">
-            RATIO <span className="text-slate-900 dark:text-[#F5FDFF] font-bold">{aspectRatio}:1</span> ·{" "}
-            <span className="text-sky-700 dark:text-[#DDF0C2] font-bold">{areaMm2} mm²</span>
+          {/* Bottom-Left Geometry Readout + Live In-Camera Status Pill */}
+          <div className="absolute bottom-2.5 inset-x-2.5 z-20 pointer-events-none flex items-center justify-between gap-2">
+            <div className="bg-white/90 dark:bg-[#0D191C]/90 backdrop-blur-md px-2.5 py-1 rounded-full border border-slate-200 dark:border-[#294044] text-[10px] font-mono text-slate-600 dark:text-[#8C999A] shadow-xs">
+              RATIO <span className="text-slate-900 dark:text-[#F5FDFF] font-bold">{aspectRatio}:1</span> ·{" "}
+              <span className="text-sky-700 dark:text-[#DDF0C2] font-bold">{areaMm2} mm²</span>
+            </div>
+            <div
+              className={`px-3 py-1 rounded-full text-[11px] font-bold backdrop-blur-md shadow-sm border truncate max-w-[55%] ${
+                isLocked
+                  ? "bg-emerald-600/90 text-white border-emerald-400"
+                  : framing.canLock
+                  ? "bg-sky-600/90 text-white border-sky-400"
+                  : "bg-slate-900/80 text-white border-slate-600"
+              }`}
+            >
+              {isLocked
+                ? "Locked ✓"
+                : autoCapturePct > 0
+                ? `Hold steady… ${autoCapturePct}%`
+                : framing.label}
+            </div>
           </div>
         </div>
 
@@ -821,16 +1104,31 @@ export default function WorkpieceScanPage() {
         )}
 
         {/* Professional AI Pipeline Telemetry Pill */}
-        <div className="flex items-center justify-between px-3 py-2 rounded-2xl bg-white dark:bg-[#15282C] border border-slate-200 dark:border-[#294044] text-xs shadow-xs">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="inline-block w-2 h-2 rounded-full bg-sky-500 dark:bg-[#0EB29A] animate-pulse shrink-0" />
-            <span className="font-semibold text-slate-700 dark:text-[#F5FDFF] truncate">
-              AI Pipeline: <span className="text-sky-700 dark:text-[#0EB29A]">{aiEngine}</span>
+        <div className="px-3 py-2 rounded-2xl bg-white dark:bg-[#15282C] border border-slate-200 dark:border-[#294044] text-xs shadow-xs space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="inline-block w-2 h-2 rounded-full bg-sky-500 dark:bg-[#0EB29A] animate-pulse shrink-0" />
+              <span className="font-semibold text-slate-700 dark:text-[#F5FDFF] truncate">
+                AI Pipeline:{" "}
+                <span className="text-sky-700 dark:text-[#0EB29A]">
+                  {onnxProgress.pct !== null
+                    ? `${onnxProgress.label || "Loading AI"} (${onnxProgress.pct}%)`
+                    : aiEngine}
+                </span>
+              </span>
+            </div>
+            <span className="font-mono text-[11px] font-bold text-slate-500 dark:text-[#8C999A] shrink-0">
+              {edgeConfidence}% conf
             </span>
           </div>
-          <span className="font-mono text-[11px] font-bold text-slate-500 dark:text-[#8C999A] shrink-0">
-            {edgeConfidence}% conf
-          </span>
+          {onnxProgress.pct !== null && (
+            <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-[#294044] overflow-hidden">
+              <div
+                className="h-full bg-sky-600 dark:bg-[#0EB29A] transition-all duration-200"
+                style={{ width: `${Math.max(4, Math.min(100, onnxProgress.pct))}%` }}
+              />
+            </div>
+          )}
         </div>
         {scanMessage && (
           <div className="px-3 py-2 rounded-xl bg-sky-50 dark:bg-[#15282C] border border-sky-200 dark:border-[#0EB29A]/50 text-xs font-medium text-sky-900 dark:text-[#DDF0C2]">
@@ -838,38 +1136,174 @@ export default function WorkpieceScanPage() {
           </div>
         )}
 
-        {/* Uniform Action Controls Bar (2x2 on mobile, 4-across on wider screens so labels never clip) */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-          <HudButton
-            variant="secondary"
-            size="md"
-            fullWidth
-            isLoading={isAiRunning}
-            onClick={handleAutoSegment}
-          >
-            <Sparkles className="w-4 h-4 text-sky-600 dark:text-[#DDF0C2] shrink-0" />
-            <span>AI Snap</span>
-          </HudButton>
+        {/* Adobe Scan Bottom Camera Shutter Dock */}
+        <div className="bg-white dark:bg-[#15282C] border-t border-slate-200 dark:border-[#294044] px-4 py-3 shadow-lg space-y-2.5 shrink-0">
+          {!isLocked ? (
+            <div className="flex items-center justify-between gap-2">
+              {/* Left: Photo Upload + Sample */}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex flex-col items-center justify-center w-12 h-12 rounded-2xl bg-slate-100 dark:bg-[#101F23] border border-slate-200 dark:border-[#294044] text-slate-700 dark:text-[#F5FDFF] hover:border-sky-400 transition-colors"
+                  title="Upload Photo"
+                >
+                  <Upload className="w-4 h-4 text-sky-600 dark:text-[#0EB29A]" />
+                  <span className="text-[9px] font-bold mt-0.5">Photo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLoadSamplePcb}
+                  className="flex flex-col items-center justify-center w-12 h-12 rounded-2xl bg-slate-100 dark:bg-[#101F23] border border-slate-200 dark:border-[#294044] text-slate-700 dark:text-[#F5FDFF] hover:border-emerald-400 transition-colors"
+                  title="Load Sample Board"
+                >
+                  <Cpu className="w-4 h-4 text-emerald-600 dark:text-[#4ADE80]" />
+                  <span className="text-[9px] font-bold mt-0.5">Sample</span>
+                </button>
+              </div>
 
-          <HudButton
-            variant="secondary"
-            size="md"
-            fullWidth
-            onClick={handleLoadSamplePcb}
-          >
-            <Cpu className="w-4 h-4 text-emerald-600 dark:text-[#4ADE80] shrink-0" />
-            <span>Sample</span>
-          </HudButton>
+              {/* Center: Adobe Scan Big Shutter / Capture Button */}
+              <button
+                type="button"
+                disabled={isAiRunning}
+                onClick={async () => {
+                  await handleAutoSegment();
+                  const cRect = containerRef.current?.getBoundingClientRect();
+                  const latest = getLatestCorners();
+                  if (cRect) saveThumbnail(cRect.width, cRect.height, undefined, latest);
+                  lockBoundary();
+                  triggerCaptureFeedback();
+                }}
+                className={`relative w-16 h-16 rounded-full flex items-center justify-center transition-transform active:scale-95 ${
+                  framing.canLock
+                    ? "ring-4 ring-sky-400/50 dark:ring-[#0EB29A]/50 bg-sky-600 dark:bg-[#0EB29A]"
+                    : "ring-4 ring-slate-300 dark:ring-[#294044] bg-slate-800 dark:bg-slate-200"
+                }`}
+                title="Capture & Lock Board"
+              >
+                <span
+                  className={`w-12 h-12 rounded-full border-2 border-white dark:border-[#0D191C] flex items-center justify-center ${
+                    isAiRunning ? "animate-pulse" : ""
+                  }`}
+                >
+                  <Sparkles className="w-5 h-5 text-white dark:text-[#0D191C]" />
+                </span>
+              </button>
 
-          <HudButton
-            variant="secondary"
-            size="md"
-            fullWidth
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <Upload className="w-4 h-4 text-sky-600 dark:text-[#0EB29A] shrink-0" />
-            <span>Photo</span>
-          </HudButton>
+              {/* Right: Auto-Track & Calibration Drawer */}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAutoTracking(!isAutoTracking)}
+                  className={`flex flex-col items-center justify-center w-12 h-12 rounded-2xl border transition-colors ${
+                    isAutoTracking
+                      ? "bg-sky-50 dark:bg-[#1C332E] border-sky-400 dark:border-[#0EB29A] text-sky-700 dark:text-[#0EB29A]"
+                      : "bg-slate-100 dark:bg-[#101F23] border-slate-200 dark:border-[#294044] text-slate-500 dark:text-[#8C999A]"
+                  }`}
+                  title="Toggle Auto Edge Tracking"
+                >
+                  <Lock className="w-4 h-4" />
+                  <span className="text-[9px] font-bold mt-0.5">{isAutoTracking ? "Auto" : "Manual"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCalibration((v) => !v)}
+                  className={`flex flex-col items-center justify-center w-12 h-12 rounded-2xl border transition-colors ${
+                    showCalibration
+                      ? "bg-sky-50 dark:bg-[#1C332E] border-sky-400 dark:border-[#0EB29A] text-sky-700 dark:text-[#0EB29A]"
+                      : "bg-slate-100 dark:bg-[#101F23] border-slate-200 dark:border-[#294044] text-slate-600 dark:text-[#8C999A]"
+                  }`}
+                  title="Scale & Coordinates"
+                >
+                  <SlidersHorizontal className="w-4 h-4" />
+                  <span className="text-[9px] font-bold mt-0.5">Scale</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            /* Post-Capture Adobe Scan Review Sheet */
+            <div className="space-y-2.5 pop-in">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  {reviewThumbUrl ? (
+                    <img
+                      src={reviewThumbUrl}
+                      alt="Perspective warped scan"
+                      className="w-14 h-11 rounded-lg object-cover border border-emerald-400 shadow-xs shrink-0 transition-all"
+                    />
+                  ) : (
+                    <span className="w-8 h-8 rounded-full bg-emerald-600 dark:bg-[#4ADE80] text-white dark:text-[#0D191C] flex items-center justify-center shrink-0">
+                      <Check className="w-4 h-4 stroke-[3]" />
+                    </span>
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-xs font-extrabold text-slate-900 dark:text-[#F5FDFF] truncate">
+                      Board Scan Locked
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500 dark:text-[#8C999A] truncate">
+                      {aspectRatio}:1 · {areaMm2} mm² · {edgeConfidence}% conf
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextCrisp = !enhanceCrop;
+                      setEnhanceCrop(nextCrisp);
+                      const cRect = containerRef.current?.getBoundingClientRect();
+                      if (cRect) saveThumbnail(cRect.width, cRect.height, nextCrisp);
+                    }}
+                    className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold transition-colors ${
+                      enhanceCrop
+                        ? "bg-sky-50 dark:bg-[#1C332E] border-sky-400 dark:border-[#0EB29A] text-sky-700 dark:text-[#0EB29A]"
+                        : "border-slate-300 dark:border-[#294044] text-slate-600 dark:text-[#8C999A]"
+                    }`}
+                  >
+                    {enhanceCrop ? "Crisp ✓" : "Original"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReviewThumbUrl(null);
+                      setAiConfirmed(false);
+                      stableCountRef.current = 0;
+                      setAutoCapturePct(0);
+                      unlockBoundary();
+                      setAutoTracking(true);
+                      setScanMessage("Aiming at board — hold steady to auto-capture.");
+                      setTimeout(() => setScanMessage(null), 2500);
+                    }}
+                    className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-[#294044] text-xs font-bold text-slate-700 dark:text-[#F5FDFF] hover:bg-slate-100 dark:hover:bg-[#101F23]"
+                  >
+                    Retake
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <HudButton
+                  variant="secondary"
+                  size="lg"
+                  fullWidth
+                  onClick={() => handleConfirmAndProceed("/material")}
+                  className="col-span-1 text-xs"
+                >
+                  <span>Material</span>
+                </HudButton>
+                <HudButton
+                  variant="primary"
+                  size="lg"
+                  fullWidth
+                  onClick={() => handleConfirmAndProceed("/viewport")}
+                  className="col-span-2 flex items-center justify-center gap-2"
+                >
+                  <span>Inspect Live (AR)</span>
+                  <ArrowRight className="w-4 h-4" />
+                </HudButton>
+              </div>
+            </div>
+          )}
+
           <input
             ref={fileInputRef}
             type="file"
@@ -877,41 +1311,96 @@ export default function WorkpieceScanPage() {
             onChange={handleFileUpload}
             className="hidden"
           />
-
-          <HudButton
-            variant={isLocked ? "safe" : "secondary"}
-            size="md"
-            fullWidth
-            onClick={isLocked ? unlockBoundary : lockBoundary}
-          >
-            {isLocked ? (
-              <>
-                <Unlock className="w-4 h-4 text-emerald-600 dark:text-inherit shrink-0" />
-                <span>Unlock</span>
-              </>
-            ) : (
-              <>
-                <Lock className="w-4 h-4 text-sky-600 dark:text-[#0EB29A] shrink-0" />
-                <span>Lock</span>
-              </>
-            )}
-          </HudButton>
         </div>
 
-        {/* Live CV Auto-Track Switch (Astryx Switch) */}
-        {cameraActive && !uploadedImageUrl && !isLocked && (
-          <div className="px-3.5 py-2.5 bg-white dark:bg-[#15282C] rounded-2xl border border-slate-200 dark:border-[#294044]">
-            <Switch
-              label="Continuous Live AI Edge Tracking"
-              labelPosition="start"
-              labelSpacing="spread"
-              width="100%"
-              size="sm"
-              value={isAutoTracking}
-              onChange={(checked: boolean) => setAutoTracking(checked)}
-            />
+        {/* Collapsible Scale Calibration & Telemetry Sheet */}
+        {showCalibration && (
+          <div
+            className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-end justify-center"
+            onClick={() => setShowCalibration(false)}
+          >
+            <div
+              className="w-full max-w-[540px] max-h-[75dvh] overflow-y-auto bg-white dark:bg-[#0D191C] rounded-t-3xl border-t border-slate-200 dark:border-[#294044] p-4 space-y-3"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-extrabold uppercase tracking-wider text-slate-900 dark:text-[#F5FDFF]">
+                  Scale Calibration &amp; Coordinates
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowCalibration(false)}
+                  className="p-1.5 rounded-full bg-slate-100 dark:bg-[#15282C] text-slate-600 dark:text-[#8C999A]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+        {/* Physical Scale Calibration (mm) */}
+        <ChamferedCard className="p-3.5 space-y-2">
+          <div className="text-xs font-mono text-slate-600 dark:text-[#8C999A] uppercase tracking-wider flex items-center justify-between font-semibold">
+            <span>PHYSICAL SCALE CALIBRATION (MM)</span>
+            <span className="text-sky-600 dark:text-[#0EB29A]">
+              {Number(calLengthMm) >= 10 && Number(calWidthMm) >= 10
+                ? `${Math.round(Number(calLengthMm) * Number(calWidthMm))} mm²`
+                : `CV Est. ${areaMm2} mm²`}
+            </span>
           </div>
-        )}
+          <div className="flex flex-wrap gap-1.5">
+            {[
+              { label: "CV Auto", l: "", w: "" },
+              { label: "Uno 68.6×53.4", l: "68.6", w: "53.4" },
+              { label: "RPi 85×56", l: "85", w: "56" },
+              { label: "Eurocard 160×100", l: "160", w: "100" },
+            ].map((p) => {
+              const active = calLengthMm === p.l && calWidthMm === p.w;
+              return (
+                <button
+                  key={p.label}
+                  type="button"
+                  onClick={() => {
+                    setCalLengthMm(p.l);
+                    setCalWidthMm(p.w);
+                  }}
+                  className={`px-2 py-1 rounded-lg text-[10px] font-mono font-bold border transition-colors ${
+                    active
+                      ? "bg-sky-600 text-white border-sky-600 dark:bg-[#0EB29A] dark:text-[#0D191C] dark:border-[#0EB29A]"
+                      : "bg-slate-50 dark:bg-[#101F23] text-slate-600 dark:text-[#8C999A] border-slate-200 dark:border-[#294044]"
+                  }`}
+                >
+                  {p.label}
+                </button>
+              );
+            })}
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="text-[10px] font-mono text-slate-500 dark:text-[#8C999A] space-y-1">
+              <span>LENGTH (MM)</span>
+              <input
+                type="number"
+                min={10}
+                max={1000}
+                step="0.1"
+                placeholder="Auto"
+                value={calLengthMm}
+                onChange={(e) => setCalLengthMm(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-[#101F23] border border-slate-200 dark:border-[#294044] text-xs text-slate-900 dark:text-[#F5FDFF]"
+              />
+            </label>
+            <label className="text-[10px] font-mono text-slate-500 dark:text-[#8C999A] space-y-1">
+              <span>WIDTH (MM)</span>
+              <input
+                type="number"
+                min={10}
+                max={1000}
+                step="0.1"
+                placeholder="Auto"
+                value={calWidthMm}
+                onChange={(e) => setCalWidthMm(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-[#101F23] border border-slate-200 dark:border-[#294044] text-xs text-slate-900 dark:text-[#F5FDFF]"
+              />
+            </label>
+          </div>
+        </ChamferedCard>
 
         {/* Geometric Telemetry Card */}
         <ChamferedCard className="p-3.5 space-y-2">
@@ -935,19 +1424,24 @@ export default function WorkpieceScanPage() {
           </div>
         </ChamferedCard>
 
-        {/* Bottom CTA to proceed */}
-        <div className="pt-1 mt-auto">
-          <HudButton
-            variant="primary"
-            size="lg"
-            fullWidth
-            onClick={handleConfirmAndProceed}
-            className="flex items-center justify-center gap-2"
-          >
-            <span>Continue</span>
-            <ArrowRight className="w-4 h-4" />
-          </HudButton>
-        </div>
+        {/* Bottom CTA to proceed when unlocked */}
+        {!isLocked && (
+          <div className="pt-1">
+            <HudButton
+              variant="primary"
+              size="lg"
+              fullWidth
+              onClick={() => handleConfirmAndProceed("/material")}
+              className="flex items-center justify-center gap-2"
+            >
+              <span>{getUiCopy().common.continueBtn}</span>
+              <ArrowRight className="w-4 h-4" />
+            </HudButton>
+          </div>
+        )}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

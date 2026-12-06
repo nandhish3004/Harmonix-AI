@@ -9,7 +9,9 @@ import { HudButton } from "@/components/ui/HudButton";
 import { HudBadge } from "@/components/ui/HudBadge";
 import { TestGuide } from "@/components/guide/TestGuide";
 import { useAutoAdvance } from "@/context/autopilot";
-import { getStoredActiveMode, getStoredPlateGeometry } from "@/utils/physics";
+import { getStoredActiveMode, getStoredMassRatio, getStoredPlateGeometry, getStoredThickness, hasStoredScan } from "@/utils/physics";
+import { getUiCopy } from "@/utils/i18n";
+import { diagnoseHarshNdt, HarshNdtDiagnosis } from "@/utils/aiClient";
 
 export default function DefectAnalysisPage() {
   const router = useRouter();
@@ -19,6 +21,7 @@ export default function DefectAnalysisPage() {
   const [actualHz, setActualHz] = useState<number>(740);
   const [isMeasuredSource, setIsMeasuredSource] = useState<boolean>(false);
   const [plateAreaMm2, setPlateAreaMm2] = useState<number>(14250);
+  const [harshAi, setHarshAi] = useState<HarshNdtDiagnosis | null>(null);
 
   useEffect(() => {
     const mode = getStoredActiveMode();
@@ -42,16 +45,43 @@ export default function DefectAnalysisPage() {
   }, []);
 
   const deltaHz = actualHz - baselineHz;
-  const freqRatioSq = Math.pow(actualHz / Math.max(1, baselineHz), 2);
+  const freqRatio = actualHz / Math.max(1, baselineHz);
+  const freqRatioSq = Math.pow(freqRatio, 2);
   const stiffnessDeltaPct = ((freqRatioSq - 1) * 100).toFixed(1);
   const damageIndex = Math.max(0, 1 - freqRatioSq);
   const voidRadiusMm = Math.sqrt((Math.abs(1 - freqRatioSq) * plateAreaMm2) / Math.PI);
-  const defectDetected = Math.abs(deltaHz) > 15;
+  const defectDetected = Math.abs(deltaHz) > 15 || (harshAi !== null && harshAi.label !== "NOMINAL");
+
+  useEffect(() => {
+    let cancelled = false;
+    const thick = getStoredThickness();
+    const massRatio = getStoredMassRatio();
+    diagnoseHarshNdt({
+      freq_ratio: freqRatio,
+      q_ratio: Math.max(0.25, Math.min(1.1, 1 - Math.abs(1 - freqRatio) * 1.8)),
+      snr_db: 18,
+      ambient_db: -55,
+      edge_asym: Math.min(0.85, Math.abs(1 - freqRatio) * 2.5),
+      temp_c: 25,
+      mass_ratio: massRatio,
+      thickness_mm: thick,
+      damping_shift: Math.max(0, (1 - freqRatio) * 1.5),
+    }).then((res) => {
+      if (!cancelled) setHarshAi(res);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [freqRatio]);
 
   const handleProceed = () => {
     if (typeof window !== "undefined") {
       localStorage.setItem("harmonix_defect_detected", String(defectDetected));
       localStorage.setItem("harmonix_delta_hz", String(deltaHz));
+      if (isMeasuredSource || actualHz !== baselineHz) {
+        localStorage.setItem("harmonix_measured_freq", String(actualHz));
+        localStorage.setItem("harmonix_freq_source", "measured");
+      }
     }
     router.push("/export");
   };
@@ -61,19 +91,26 @@ export default function DefectAnalysisPage() {
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-[#0D191C] flex flex-col transition-colors duration-200">
       <HudHeader
-        title="DEFECT ANOMALY CALLER"
-        step="SCREEN 09 // 10"
-        subtitle="Baseline Comparison & Subsurface Void NDT"
+        title="HEALTH CHECK"
+        step="PHASE 2 // ANALYZE"
+        subtitle="Surface & Structure Check"
         backHref="/stress"
         rightAction={
           <HudBadge variant={defectDetected ? "danger" : "safe"} dot>
-            {defectDetected ? "DEFECT FLAGGED" : "NOMINAL PASS"}
+            {defectDetected ? "ISSUE FOUND" : "HEALTHY"}
           </HudBadge>
         }
       />
 
       <div className="p-4 space-y-4 flex-1 flex flex-col">
+        {!hasStoredScan() && (
+          <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-700/40 text-xs font-medium text-amber-800 dark:text-amber-200">
+            {getUiCopy().common.sampleNotice}
+          </div>
+        )}
         <TestGuide kind="health" open={guideOpen} onDone={() => setGuideOpen(false)} />
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+        <div className="space-y-4">
         {/* Main Defect Callout Banner */}
         <ChamferedCard
           variant={defectDetected ? "danger" : "safe"}
@@ -94,8 +131,8 @@ export default function DefectAnalysisPage() {
               )}
               <span>
                 {defectDetected
-                  ? "SUB-SURFACE ANOMALY IDENTIFIED"
-                  : "STRUCTURAL INTEGRITY VERIFIED"}
+                  ? "POSSIBLE DAMAGE DETECTED"
+                  : "LOOKS HEALTHY"}
               </span>
             </div>
             <span
@@ -105,7 +142,7 @@ export default function DefectAnalysisPage() {
                   : "bg-emerald-600 text-white dark:bg-[#4ADE80] dark:text-[#0D191C]"
               }`}
             >
-              {defectDetected ? "98.4% CONF" : "PASS"}
+              {harshAi ? `${harshAi.label} · ${harshAi.confidence}%` : defectDetected ? getUiCopy().common.cards.needsCheck : getUiCopy().common.cards.pass}
             </span>
           </div>
 
@@ -116,20 +153,20 @@ export default function DefectAnalysisPage() {
                 : "text-emerald-800 dark:text-[#DDF0C2]"
             }`}
           >
-            {defectDetected
-              ? `Frequency shift (${deltaHz >= 0 ? `+${deltaHz}` : deltaHz} Hz) exceeds ±15 Hz NDT threshold. Asymmetrical nodal distortion flagged.`
-              : isMeasuredSource
-              ? `Measured tap resonance (${actualHz} Hz) aligns with baseline (${baselineHz} Hz) within ±15 Hz NDT tolerance.`
-              : `No physical tap deviation measured yet — showing theoretical baseline (${baselineHz} Hz). Move the slider below to simulate a structural void.`}
+            {harshAi
+              ? `${harshAi.model}: ${harshAi.label} (Severity ${Math.round(harshAi.severity * 100)}%, Δf=${deltaHz >= 0 ? `+${deltaHz}` : deltaHz} Hz).`
+              : defectDetected
+              ? `Δf=${deltaHz >= 0 ? `+${deltaHz}` : deltaHz} Hz exceeds ±15 Hz safe limit.`
+              : `Δf=${deltaHz >= 0 ? `+${deltaHz}` : deltaHz} Hz within normal range.`}
           </p>
 
           <div className="flex items-center justify-between text-[10px] font-mono text-slate-600 dark:text-[#8C999A]">
-            <span>SOURCE: {isMeasuredSource ? "EMPIRICAL MIC TAP" : "THEORETICAL BASELINE (SIMULATION READY)"}</span>
+            <span>MODE: {isMeasuredSource ? "LIVE CHECK" : "BASELINE SIMULATION"}</span>
           </div>
 
           <div className="grid grid-cols-2 gap-2 pt-1 text-[11px] font-mono">
             <div className="bg-white/80 dark:bg-[#101F23]/80 p-2 rounded border border-slate-200 dark:border-[#294044]">
-              <span className="text-slate-500 dark:text-[#8C999A] block text-[9px]">GOLDEN REF FREQ:</span>
+              <span className="text-slate-500 dark:text-[#8C999A] block text-[9px]">EXPECTED PITCH:</span>
               <span className="text-slate-900 dark:text-[#F5FDFF] font-bold">{baselineHz} Hz</span>
             </div>
             <div className="bg-white/80 dark:bg-[#101F23]/80 p-2 rounded border border-slate-200 dark:border-[#294044]">
@@ -146,7 +183,9 @@ export default function DefectAnalysisPage() {
         </ChamferedCard>
 
         {/* Asymmetry Comparison Viewport Frame */}
-        <div className="relative w-full aspect-square bg-slate-100 dark:bg-[#101F23] rounded-[16px] border border-slate-300 dark:border-[#294044] overflow-hidden flex items-center justify-center shadow-md dark:shadow-xl">
+        </div>
+        <div className="space-y-4">
+        <div className="relative w-full max-w-[440px] mx-auto aspect-square bg-slate-100 dark:bg-[#101F23] rounded-2xl border border-slate-300 dark:border-[#294044] overflow-hidden flex items-center justify-center shadow-md dark:shadow-xl">
           <div className="absolute inset-0 ar-grid-bg opacity-50 dark:opacity-30 pointer-events-none" />
 
           <svg className="w-full h-full p-6" viewBox="0 0 320 320">
@@ -185,7 +224,7 @@ export default function DefectAnalysisPage() {
                   strokeDasharray="3 3"
                 />
                 <text x="215" y="100" fill="#DC2626" fontSize="10" fontFamily="monospace" textAnchor="middle" fontWeight="bold">
-                  VOID r≈{voidRadiusMm.toFixed(1)}mm
+                  WEAK SPOT r≈{voidRadiusMm.toFixed(1)}mm
                 </text>
               </>
             )}
@@ -202,7 +241,7 @@ export default function DefectAnalysisPage() {
         {/* Interactive Measured Frequency Comparison Slider */}
         <ChamferedCard className="p-3.5 space-y-2">
           <div className="flex items-center justify-between text-xs font-mono">
-            <span className="text-slate-500 dark:text-[#8C999A]">SIMULATE / ADJUST MEASURED FREQ:</span>
+            <span className="text-slate-500 dark:text-[#8C999A]">TEST FREQUENCY:</span>
             <span className="text-slate-900 dark:text-[#F5FDFF] font-bold">{actualHz} Hz</span>
           </div>
           <input
@@ -216,21 +255,21 @@ export default function DefectAnalysisPage() {
           />
 
           <div className="flex items-center justify-between text-xs font-mono pt-1">
-            <span className="text-slate-500 dark:text-[#8C999A]">STIFFNESS PERTURBATION (Δk/k₀):</span>
+            <span className="text-slate-500 dark:text-[#8C999A]">STRENGTH CHANGE:</span>
             <span className={`font-bold ${defectDetected ? "text-red-700 dark:text-[#FF4444]" : "text-emerald-700 dark:text-[#4ADE80]"}`}>
-              {stiffnessDeltaPct}% (D = {damageIndex.toFixed(3)})
+              {stiffnessDeltaPct}%
             </span>
           </div>
           <div className="flex items-center justify-between text-xs font-mono">
-            <span className="text-slate-500 dark:text-[#8C999A]">EQUIVALENT VOID RADIUS:</span>
+            <span className="text-slate-500 dark:text-[#8C999A]">ESTIMATED DEFECT SIZE:</span>
             <span className="text-sky-700 dark:text-[#DDF0C2] font-bold">
-              {voidRadiusMm.toFixed(1)} mm (A = {plateAreaMm2} mm²)
+              {voidRadiusMm.toFixed(1)} mm
             </span>
           </div>
           <div className="flex items-center justify-between text-xs font-mono">
-            <span className="text-slate-500 dark:text-[#8C999A]">NDT STANDARD CONFORMANCE:</span>
+            <span className="text-slate-500 dark:text-[#8C999A]">OVERALL RESULT:</span>
             <span className={`font-bold ${defectDetected ? "text-red-700 dark:text-[#FF4444]" : "text-emerald-700 dark:text-[#4ADE80]"}`}>
-              {defectDetected ? "NON-CONFORMANT (FAIL)" : "CONFORMANT (PASS)"}
+              {defectDetected ? "NEEDS CHECK" : "PASS"}
             </span>
           </div>
         </ChamferedCard>
@@ -246,6 +285,8 @@ export default function DefectAnalysisPage() {
             <span>Create My Report</span>
             <ArrowRight className="w-4 h-4" />
           </HudButton>
+        </div>
+        </div>
         </div>
       </div>
     </div>

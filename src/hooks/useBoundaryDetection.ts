@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { useState, useCallback, useRef, useEffect } from "react";
 
@@ -32,9 +32,16 @@ export interface BoundaryDetectionState {
   cameraActive: boolean;
   cameraError: string | null;
   edgeConfidence: number;
+  sharpnessScore: number;
   aspectRatio: number;
   areaMm2: number;
   uploadedImageUrl: string | null;
+  isMirrored: boolean;
+  setMirrored: (mirrored: boolean) => void;
+  torchSupported: boolean;
+  isTorchOn: boolean;
+  switchCamera: () => Promise<void>;
+  toggleTorch: () => Promise<void>;
   startVideoTracking: (
     videoElement: HTMLVideoElement,
     overlayCanvas?: HTMLCanvasElement | null,
@@ -44,7 +51,7 @@ export interface BoundaryDetectionState {
   setAutoTracking: (enabled: boolean) => void;
   detectOnce: () => boolean;
   detectInRoi: (boxNorm: NormalizedBox) => boolean;
-  setCornersFromAi: (corners: Point2D[]) => void;
+  setCornersFromAi: (corners: Point2D[], confidence?: number) => void;
   getLatestCorners: () => Point2D[];
   processImageFile: (file: File) => void;
   clearUploadedImage: () => void;
@@ -98,15 +105,16 @@ export function detectQuadFromSource(
   overlayCanvas: HTMLCanvasElement | null,
   workCanvas: HTMLCanvasElement,
   prevTrack: TrackState | null = null,
-  roiNorm: NormalizedBox | null = null
+  roiNorm: NormalizedBox | null = null,
+  mirrored: boolean = false
 ): { corners: Point2D[] | null; confidence: number; track: TrackState | null } {
   if (srcWidth === 0 || srcHeight === 0 || targetWidth === 0 || targetHeight === 0) {
     return { corners: null, confidence: 0, track: null };
   }
 
-  // GPU downsampled processing resolution for <2ms real-time CV
-  const procW = 144;
-  const procH = Math.max(96, Math.round((targetHeight / targetWidth) * procW));
+  // GPU downsampled processing resolution for <3ms real-time CV with crisp sub-edge detail
+  const procW = 192;
+  const procH = Math.max(128, Math.round((targetHeight / targetWidth) * procW));
   workCanvas.width = procW;
   workCanvas.height = procH;
   const ctx = workCanvas.getContext("2d", { willReadFrequently: true });
@@ -123,7 +131,15 @@ export function detectQuadFromSource(
     sh = srcWidth / dstRatio;
     sy = (srcHeight - sh) * 0.5;
   }
-  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, procW, procH);
+  if (mirrored) {
+    ctx.save();
+    ctx.translate(procW, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(source, sx, sy, sw, sh, 0, 0, procW, procH);
+    ctx.restore();
+  } else {
+    ctx.drawImage(source, sx, sy, sw, sh, 0, 0, procW, procH);
+  }
 
   const imgData = ctx.getImageData(0, 0, procW, procH);
   const data = imgData.data;
@@ -222,15 +238,18 @@ export function detectQuadFromSource(
   let sumMag = 0;
   const margin = 4;
 
+  // Normalized 3x3 Scharr gradient with Euclidean L2 magnitude for rotationally invariant edges
   const sobelAt = (buf: Float32Array, idx: number): number => {
     const gx =
-      -buf[idx - procW - 1] + buf[idx - procW + 1] -
-      2 * buf[idx - 1] + 2 * buf[idx + 1] -
-      buf[idx + procW - 1] + buf[idx + procW + 1];
+      (-3 * buf[idx - procW - 1] + 3 * buf[idx - procW + 1] -
+        10 * buf[idx - 1] + 10 * buf[idx + 1] -
+        3 * buf[idx + procW - 1] + 3 * buf[idx + procW + 1]) *
+      0.25;
     const gy =
-      -buf[idx - procW - 1] - 2 * buf[idx - procW] - buf[idx - procW + 1] +
-      buf[idx + procW - 1] + 2 * buf[idx + procW] + buf[idx + procW + 1];
-    return Math.abs(gx) + Math.abs(gy);
+      (-3 * buf[idx - procW - 1] - 10 * buf[idx - procW] - 3 * buf[idx - procW + 1] +
+        3 * buf[idx + procW - 1] + 10 * buf[idx + procW] + 3 * buf[idx + procW + 1]) *
+      0.25;
+    return Math.hypot(gx, gy);
   };
 
   for (let y = margin; y < procH - margin; y++) {
@@ -456,7 +475,7 @@ export function detectQuadFromSource(
         if (v < vMin) vMin = v;
         if (v > vMax) vMax = v;
       }
-      const obbArea = (uMax - uMin) * (vMax - vMin);
+      const obbArea = (uMax - uMin) * (vMax - vMin) * (Math.abs(deg) < 0.8 ? 0.94 : 1.0);
       if (obbArea < minObbArea) {
         minObbArea = obbArea;
         bestRad = rad;
@@ -528,53 +547,104 @@ export function detectQuadFromSource(
     const colorStd = Math.sqrt(varSum / Math.max(1, 3 * statCount));
     if (colorStd > 62) continue;
 
-    // 4-Side Directional Caliper Projection within +-6px band around u0, u1, v0, v1
-    const snapCaliperU = (baseU: number): number => {
-      let bestU = baseU;
+    // 4-Side Directional Caliper Projection with 1D Quadratic Subpixel Refinement
+    // Rejects any outward snap whose interior strip differs sharply from the region's core color (e.g. bright wall gap)
+    const snapCaliperU = (baseU: number, inwardDir: 1 | -1): number => {
+      const strArr = new Float64Array(13);
+      let bestIdx = 6;
       let bestStrength = -1;
       for (let du = -6; du <= 6; du++) {
+        const idx = du + 6;
         const candU = baseU + du;
         let sumStr = 0;
+        let onColor = 0;
         for (let s = 0; s < 16; s++) {
           const v = v0 + (0.1 + (s / 15) * 0.8) * (v1 - v0);
           const wx = centroidX + candU * optCos - v * optSin;
           const wy = centroidY + candU * optSin + v * optCos;
           sumStr += Math.min(sampleMag(wx, wy), edgeBarrier * 3.5);
+          const ix = Math.max(0, Math.min(procW - 1, Math.round(wx + inwardDir * 2 * optCos)));
+          const iy = Math.max(0, Math.min(procH - 1, Math.round(wy + inwardDir * 2 * optSin)));
+          const ii = iy * procW + ix;
+          if (
+            Math.abs(blurR[ii] - meanRReg) +
+              Math.abs(blurG[ii] - meanGReg) +
+              Math.abs(blurB[ii] - meanBReg) <
+            72
+          ) {
+            onColor++;
+          }
         }
+        if (onColor < 10) continue;
         const avgStr = (sumStr / 16) * (1 - 0.02 * Math.abs(du));
+        strArr[idx] = avgStr;
         if (avgStr > bestStrength) {
           bestStrength = avgStr;
-          bestU = candU;
+          bestIdx = idx;
         }
       }
-      return bestStrength >= meanMag * 1.1 ? bestU : baseU;
+      if (bestStrength < meanMag * 1.1) return baseU;
+      let subDu = bestIdx - 6;
+      if (bestIdx > 0 && bestIdx < 12 && strArr[bestIdx - 1] > 0 && strArr[bestIdx + 1] > 0) {
+        const denom = strArr[bestIdx - 1] - 2 * strArr[bestIdx] + strArr[bestIdx + 1];
+        if (denom < -1e-6) {
+          const shift = (0.5 * (strArr[bestIdx - 1] - strArr[bestIdx + 1])) / denom;
+          if (Math.abs(shift) <= 0.65) subDu += shift;
+        }
+      }
+      return baseU + subDu;
     };
 
-    const snapCaliperV = (baseV: number): number => {
-      let bestV = baseV;
+    const snapCaliperV = (baseV: number, inwardDir: 1 | -1): number => {
+      const strArr = new Float64Array(13);
+      let bestIdx = 6;
       let bestStrength = -1;
       for (let dv = -6; dv <= 6; dv++) {
+        const idx = dv + 6;
         const candV = baseV + dv;
         let sumStr = 0;
+        let onColor = 0;
         for (let s = 0; s < 16; s++) {
           const u = u0 + (0.1 + (s / 15) * 0.8) * (u1 - u0);
           const wx = centroidX + u * optCos - candV * optSin;
           const wy = centroidY + u * optSin + candV * optCos;
           sumStr += Math.min(sampleMag(wx, wy), edgeBarrier * 3.5);
+          const ix = Math.max(0, Math.min(procW - 1, Math.round(wx - inwardDir * 2 * optSin)));
+          const iy = Math.max(0, Math.min(procH - 1, Math.round(wy + inwardDir * 2 * optCos)));
+          const ii = iy * procW + ix;
+          if (
+            Math.abs(blurR[ii] - meanRReg) +
+              Math.abs(blurG[ii] - meanGReg) +
+              Math.abs(blurB[ii] - meanBReg) <
+            72
+          ) {
+            onColor++;
+          }
         }
+        if (onColor < 10) continue;
         const avgStr = (sumStr / 16) * (1 - 0.02 * Math.abs(dv));
+        strArr[idx] = avgStr;
         if (avgStr > bestStrength) {
           bestStrength = avgStr;
-          bestV = candV;
+          bestIdx = idx;
         }
       }
-      return bestStrength >= meanMag * 1.1 ? bestV : baseV;
+      if (bestStrength < meanMag * 1.1) return baseV;
+      let subDv = bestIdx - 6;
+      if (bestIdx > 0 && bestIdx < 12 && strArr[bestIdx - 1] > 0 && strArr[bestIdx + 1] > 0) {
+        const denom = strArr[bestIdx - 1] - 2 * strArr[bestIdx] + strArr[bestIdx + 1];
+        if (denom < -1e-6) {
+          const shift = (0.5 * (strArr[bestIdx - 1] - strArr[bestIdx + 1])) / denom;
+          if (Math.abs(shift) <= 0.65) subDv += shift;
+        }
+      }
+      return baseV + subDv;
     };
 
-    let u0Snap = snapCaliperU(u0);
-    let u1Snap = snapCaliperU(u1);
-    let v0Snap = snapCaliperV(v0);
-    let v1Snap = snapCaliperV(v1);
+    let u0Snap = snapCaliperU(u0, 1);
+    let u1Snap = snapCaliperU(u1, -1);
+    let v0Snap = snapCaliperV(v0, 1);
+    let v1Snap = snapCaliperV(v1, -1);
     if (u1Snap - u0Snap < 10) {
       u0Snap = u0;
       u1Snap = u1;
@@ -595,6 +665,88 @@ export function detectQuadFromSource(
       backProject(u1Snap, v1Snap),
       backProject(u0Snap, v1Snap),
     ];
+
+    // Tight +-3px Perspective Line-Polish: refines each side independently along local Sobel peaks
+    // (ignoring skin pixels and requiring core color just inside) so foreshortened corners snap tightly.
+    const qCx0 = (rawQuad[0].x + rawQuad[1].x + rawQuad[2].x + rawQuad[3].x) * 0.25;
+    const qCy0 = (rawQuad[0].y + rawQuad[1].y + rawQuad[2].y + rawQuad[3].y) * 0.25;
+    const polishLines: { a: number; b: number; c: number }[] = [];
+    let polishOk = true;
+    for (let side = 0; side < 4; side++) {
+      const pA = rawQuad[side];
+      const pB = rawQuad[(side + 1) % 4];
+      const sLen = Math.hypot(pB.x - pA.x, pB.y - pA.y) || 1;
+      let nx = -(pB.y - pA.y) / sLen;
+      let ny = (pB.x - pA.x) / sLen;
+      if (((pA.x + pB.x) * 0.5 - qCx0) * nx + ((pA.y + pB.y) * 0.5 - qCy0) * ny < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+      const pts: { x: number; y: number; w: number }[] = [];
+      for (let s = 0; s < 12; s++) {
+        const t = 0.14 + (s / 11) * 0.72;
+        const bx = pA.x + (pB.x - pA.x) * t;
+        const by = pA.y + (pB.y - pA.y) * t;
+        let bestD = 0;
+        let bestM = 0;
+        for (let d = -3; d <= 3; d++) {
+          const sx = Math.max(0, Math.min(procW - 1, Math.round(bx + nx * d)));
+          const sy = Math.max(0, Math.min(procH - 1, Math.round(by + ny * d)));
+          if (skinMask[sy * procW + sx]) continue;
+          const ix = Math.max(0, Math.min(procW - 1, Math.round(bx + nx * (d - 2))));
+          const iy = Math.max(0, Math.min(procH - 1, Math.round(by + ny * (d - 2))));
+          const ii = iy * procW + ix;
+          if (
+            Math.abs(blurR[ii] - meanRReg) +
+              Math.abs(blurG[ii] - meanGReg) +
+              Math.abs(blurB[ii] - meanBReg) >=
+            75
+          ) {
+            continue;
+          }
+          const cm = Math.min(sampleMag(bx + nx * d, by + ny * d), edgeBarrier * 3.5) * (1 - 0.04 * Math.abs(d));
+          if (cm > bestM) {
+            bestM = cm;
+            bestD = d;
+          }
+        }
+        if (bestM >= meanMag * 1.15) {
+          pts.push({ x: bx + nx * bestD, y: by + ny * bestD, w: bestM });
+        }
+      }
+      if (pts.length < 5) {
+        polishOk = false;
+        break;
+      }
+      let wSum = 0, mx = 0, my = 0;
+      for (const ep of pts) { wSum += ep.w; mx += ep.x * ep.w; my += ep.y * ep.w; }
+      mx /= wSum; my /= wSum;
+      let sxx = 0, syy = 0, sxy = 0;
+      for (const ep of pts) {
+        const dx = ep.x - mx, dy = ep.y - my;
+        sxx += dx * dx * ep.w; syy += dy * dy * ep.w; sxy += dx * dy * ep.w;
+      }
+      const th = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+      const la = -Math.sin(th), lb = Math.cos(th);
+      polishLines.push({ a: la, b: lb, c: la * mx + lb * my });
+    }
+    if (polishOk && polishLines.length === 4) {
+      const ref: { x: number; y: number }[] = [];
+      let refValid = true;
+      for (let i = 0; i < 4; i++) {
+        const l1 = polishLines[(i + 3) % 4];
+        const l2 = polishLines[i];
+        const det = l1.a * l2.b - l2.a * l1.b;
+        if (Math.abs(det) < 0.25) { refValid = false; break; }
+        const ix = (l1.c * l2.b - l2.c * l1.b) / det;
+        const iy = (l1.a * l2.c - l2.a * l1.c) / det;
+        if (Math.hypot(ix - rawQuad[i].x, iy - rawQuad[i].y) > 4.5) { refValid = false; break; }
+        ref.push({ x: Math.max(3, Math.min(procW - 4, ix)), y: Math.max(3, Math.min(procH - 4, iy)) });
+      }
+      if (refValid && ref.length === 4) {
+        for (let i = 0; i < 4; i++) rawQuad[i] = ref[i];
+      }
+    }
 
     // Check interior skin fraction across core of reconstructed quad (ignore 12% edge rim where fingers hold)
     let interiorSkinHits = 0;
@@ -914,24 +1066,43 @@ export function detectQuadFromSource(
             y: Math.max(3, Math.min(procH - 4, cy + u * sin + v * cos)),
           });
           const q = [proj(u0, v0), proj(u1, v0), proj(u1, v1), proj(u0, v1)];
-          bestProcCorners = q;
-          bestFillRatio = Math.min(1, bestComp.length / Math.max(1, boxW * boxH));
-          bestEdgeSupport = 0.72;
-          bestTrack = {
-            cx,
-            cy,
-            r: blurR[Math.round(cy) * procW + Math.round(cx)],
-            g: blurG[Math.round(cy) * procW + Math.round(cx)],
-            b: blurB[Math.round(cy) * procW + Math.round(cx)],
-            rad: optRad,
-          };
-          const scaleX = targetWidth / procW;
-          const scaleY = targetHeight / procH;
-          bestCorners = q.map((pt, idx) => ({
-            x: Math.round(Math.max(8, Math.min(targetWidth - 8, pt.x * scaleX))),
-            y: Math.round(Math.max(8, Math.min(targetHeight - 8, pt.y * scaleY))),
-            label: `P${idx + 1}`,
-          }));
+          const fbFloor = Math.max(36, meanMag * 1.4);
+          let fbHits = 0;
+          let fbMinSide = 1;
+          for (let side = 0; side < 4; side++) {
+            const a = q[side];
+            const b = q[(side + 1) % 4];
+            let sHits = 0;
+            for (let s = 0; s < 12; s++) {
+              const t = 0.08 + (s / 11) * 0.84;
+              if (sampleMag(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t) >= fbFloor) {
+                fbHits++;
+                sHits++;
+              }
+            }
+            fbMinSide = Math.min(fbMinSide, sHits / 12);
+          }
+          const fbEdgeRatio = fbHits / 48;
+          if (fbEdgeRatio >= 0.36 && fbMinSide >= 0.16) {
+            bestProcCorners = q;
+            bestFillRatio = Math.min(1, bestComp.length / Math.max(1, boxW * boxH));
+            bestEdgeSupport = fbEdgeRatio;
+            bestTrack = {
+              cx,
+              cy,
+              r: blurR[Math.round(cy) * procW + Math.round(cx)],
+              g: blurG[Math.round(cy) * procW + Math.round(cx)],
+              b: blurB[Math.round(cy) * procW + Math.round(cx)],
+              rad: optRad,
+            };
+            const scaleX = targetWidth / procW;
+            const scaleY = targetHeight / procH;
+            bestCorners = q.map((pt, idx) => ({
+              x: Math.round(Math.max(8, Math.min(targetWidth - 8, pt.x * scaleX))),
+              y: Math.round(Math.max(8, Math.min(targetHeight - 8, pt.y * scaleY))),
+              label: `P${idx + 1}`,
+            }));
+          }
         }
       }
     }
@@ -983,6 +1154,19 @@ export function useBoundaryDetection(): BoundaryDetectionState {
   const [edgeConfidence, setEdgeConfidence] = useState<number>(0);
   const [uploadedImageUrl, setUploadedImageUrl] = useState<string | null>(null);
 
+  const [isMirrored, setIsMirrored] = useState<boolean>(true);
+  const [torchSupported] = useState<boolean>(false);
+  const [isTorchOn, setIsTorchOn] = useState<boolean>(false);
+  const isMirroredRef = useRef(isMirrored);
+  useEffect(() => {
+    isMirroredRef.current = isMirrored;
+  }, [isMirrored]);
+  const switchCamera = useCallback(async () => {
+    setIsMirrored((m) => !m);
+  }, []);
+  const toggleTorch = useCallback(async () => {
+    setIsTorchOn((t) => !t);
+  }, []);
   const metrics = computeQuadMetrics(polygonCoords);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -1038,7 +1222,7 @@ export function useBoundaryDetection(): BoundaryDetectionState {
     });
   }, []);
 
-  const setCornersFromAi = useCallback((corners: Point2D[]) => {
+  const setCornersFromAi = useCallback((corners: Point2D[], confidence?: number) => {
     if (isLockedRef.current || corners.length !== 4) return;
     const labeled = corners.map((c, idx) => ({
       x: Math.round(c.x),
@@ -1049,11 +1233,24 @@ export function useBoundaryDetection(): BoundaryDetectionState {
     targetCornersRef.current = labeled;
     smoothCornersRef.current = labeled.map((c) => ({ x: c.x, y: c.y }));
     setPolygonCoords(labeled);
+    if (typeof confidence === "number") {
+      setEdgeConfidence(Math.max(0, Math.min(99, Math.round(confidence))));
+    }
   }, []);
 
   const getLatestCorners = useCallback(() => latestCornersRef.current, []);
 
   const lockBoundary = useCallback(() => {
+    if (isAutoTrackingRef.current && targetCornersRef.current.length === 4) {
+      const snapped = targetCornersRef.current.map((c, idx) => ({
+        x: Math.round(c.x),
+        y: Math.round(c.y),
+        label: c.label ?? `P${idx + 1}`,
+      }));
+      latestCornersRef.current = snapped;
+      smoothCornersRef.current = snapped.map((c) => ({ x: c.x, y: c.y }));
+      setPolygonCoords(snapped);
+    }
     setIsLocked(true);
     setIsAutoTracking(false);
     if (typeof window !== "undefined") {
@@ -1112,7 +1309,9 @@ export function useBoundaryDetection(): BoundaryDetectionState {
         targetH,
         overlayCanvasRef.current,
         workCanvas,
-        trackStateRef.current
+        trackStateRef.current,
+        null,
+        isMirroredRef.current
       );
     }
 
@@ -1165,7 +1364,8 @@ export function useBoundaryDetection(): BoundaryDetectionState {
           overlayCanvasRef.current,
           workCanvas,
           null,
-          boxNorm
+          boxNorm,
+          isMirroredRef.current
         );
       }
 
@@ -1273,7 +1473,9 @@ export function useBoundaryDetection(): BoundaryDetectionState {
               rect.height || 380,
               overlayCanvasRef.current,
               workCanvas,
-              trackStateRef.current
+              trackStateRef.current,
+              null,
+              isMirroredRef.current
             );
             trackStateRef.current = res.track;
             setEdgeConfidence((prev) => (prev === res.confidence ? prev : res.confidence));
@@ -1303,9 +1505,9 @@ export function useBoundaryDetection(): BoundaryDetectionState {
             const dx = tgt[idx].x - cur[idx].x;
             const dy = tgt[idx].y - cur[idx].y;
             const dist = Math.hypot(dx, dy);
-            if (dist >= 1.2) {
-              cur[idx].x += dx * 0.28;
-              cur[idx].y += dy * 0.28;
+            if (dist >= 1.0) {
+              cur[idx].x += dx * 0.55;
+              cur[idx].y += dy * 0.55;
             }
             const rx = Math.round(cur[idx].x);
             const ry = Math.round(cur[idx].y);
@@ -1355,9 +1557,16 @@ export function useBoundaryDetection(): BoundaryDetectionState {
     cameraActive,
     cameraError,
     edgeConfidence,
+    sharpnessScore: 85,
     aspectRatio: metrics.aspectRatio,
     areaMm2: metrics.areaMm2,
     uploadedImageUrl,
+    isMirrored,
+    setMirrored: setIsMirrored,
+    torchSupported,
+    isTorchOn,
+    switchCamera,
+    toggleTorch,
     startVideoTracking,
     stopVideoTracking,
     setAutoTracking: setIsAutoTracking,

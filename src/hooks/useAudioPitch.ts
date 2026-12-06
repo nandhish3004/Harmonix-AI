@@ -8,6 +8,7 @@ export interface AudioPitchState {
   note: string;
   volume: number;
   isListening: boolean;
+  error: string | null;
   waveform: number[];
   startListening: () => Promise<void>;
   stopListening: () => void;
@@ -33,6 +34,7 @@ export function useAudioPitch(initialTargetFrequency: number = 440): AudioPitchS
   const [note, setNote] = useState<string>("A4");
   const [volume, setVolume] = useState<number>(0);
   const [isListening, setIsListening] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
   const [waveform, setWaveform] = useState<number[]>(() => new Array(32).fill(0));
 
   const targetFreqRef = useRef<number>(initialTargetFrequency);
@@ -94,56 +96,48 @@ export function useAudioPitch(initialTargetFrequency: number = 440): AudioPitchS
     }
     setWaveform(bars);
 
-    // Autocorrelation pitch detection algorithm (sensitive threshold for mobile mics)
-    if (rms > 0.0025) {
-      let r1 = 0;
-      let r2 = bufferLength - 1;
-      const thres = 0.2;
-      for (let i = 0; i < bufferLength / 2; i++) {
-        if (Math.abs(buffer[i]) < thres) {
-          r1 = i;
-          break;
-        }
-      }
-      for (let i = 1; i < bufferLength / 2; i++) {
-        if (Math.abs(buffer[bufferLength - i]) < thres) {
-          r2 = bufferLength - i;
-          break;
+    // Windowed FFT magnitude peak-picking + parabolic interpolation (60 Hz - 8000 Hz)
+    if (rms > 0.0025 && audioCtxRef.current) {
+      const sampleRate = audioCtxRef.current.sampleRate;
+      const fftSize = analyser.fftSize;
+      const freqBins = new Float32Array(analyser.frequencyBinCount);
+      analyser.getFloatFrequencyData(freqBins);
+
+      const minBin = Math.max(1, Math.floor((60 * fftSize) / sampleRate));
+      const maxBin = Math.min(freqBins.length - 2, Math.ceil((8000 * fftSize) / sampleRate));
+
+      let sumDb = 0;
+      let count = 0;
+      let peakDb = -Infinity;
+      let peakBin = -1;
+      for (let k = minBin; k <= maxBin; k++) {
+        const db = freqBins[k];
+        if (Number.isFinite(db)) {
+          sumDb += db;
+          count++;
+          if (db > peakDb) {
+            peakDb = db;
+            peakBin = k;
+          }
         }
       }
 
-      const trimmed = buffer.slice(r1, r2);
-      const c = new Float32Array(trimmed.length);
-      for (let i = 0; i < trimmed.length; i++) {
-        for (let j = 0; j < trimmed.length - i; j++) {
-          c[i] = c[i] + trimmed[j] * trimmed[j + i];
+      const avgDb = count > 0 ? sumDb / count : -100;
+      // Require peak to be clearly above noise floor (-72 dBFS) and >= 9 dB above band average
+      if (peakBin > 0 && peakDb > -72 && peakDb - avgDb >= 9) {
+        const y1 = freqBins[peakBin - 1];
+        const y2 = freqBins[peakBin];
+        const y3 = freqBins[peakBin + 1];
+        const denom = y1 - 2 * y2 + y3;
+        let refinedBin = peakBin;
+        if (Number.isFinite(y1) && Number.isFinite(y3) && Math.abs(denom) > 1e-6) {
+          const delta = (0.5 * (y1 - y3)) / denom;
+          if (Math.abs(delta) <= 0.5) {
+            refinedBin = peakBin + delta;
+          }
         }
-      }
-
-      let d = 0;
-      while (c[d] > c[d + 1]) d++;
-      let maxval = -1;
-      let maxpos = -1;
-      for (let i = d; i < trimmed.length; i++) {
-        if (c[i] > maxval) {
-          maxval = c[i];
-          maxpos = i;
-        }
-      }
-
-      let T0 = maxpos;
-      if (T0 > 1 && T0 < trimmed.length - 1) {
-        const y1 = c[T0 - 1];
-        const y2 = c[T0];
-        const y3 = c[T0 + 1];
-        const denom = 2 * (2 * y2 - y1 - y3);
-        if (Math.abs(denom) > 1e-6) {
-          T0 = T0 + (y1 - y3) / denom;
-        }
-      }
-      if (T0 > 0 && audioCtxRef.current) {
-        const detectedFreq = Math.round((audioCtxRef.current.sampleRate / T0) * 10) / 10;
-        if (detectedFreq > 20 && detectedFreq < 8000) {
+        const detectedFreq = Math.round(((refinedBin * sampleRate) / fftSize) * 10) / 10;
+        if (detectedFreq >= 60 && detectedFreq <= 8000) {
           freqRef.current = detectedFreq;
           setFrequency(detectedFreq);
           setNote(frequencyToNote(detectedFreq));
@@ -157,8 +151,12 @@ export function useAudioPitch(initialTargetFrequency: number = 440): AudioPitchS
   }, []);
 
   const startListening = useCallback(async () => {
+    setError(null);
     try {
-      if (typeof window === "undefined" || !navigator.mediaDevices) return;
+      if (typeof window === "undefined" || !navigator.mediaDevices) {
+        setError("Microphone API unavailable in this browser.");
+        return;
+      }
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -178,21 +176,19 @@ export function useAudioPitch(initialTargetFrequency: number = 440): AudioPitchS
 
       const source = audioCtx.createMediaStreamSource(stream);
       const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 2048;
+      analyser.fftSize = 4096;
+      analyser.smoothingTimeConstant = 0.25;
       source.connect(analyser);
       analyserRef.current = analyser;
 
       setIsListening(true);
       detectPitch();
     } catch (err) {
-      console.warn("Audio input not accessible or denied. Using fallback synthetic pitch mode.", err);
-      // Fallback synthetic frequency oscillator for development/testing
-      setIsListening(true);
-      setFrequency(initialTargetFrequency);
-      setNote(frequencyToNote(initialTargetFrequency));
-      setIsResonant(true);
+      const msg = err instanceof Error ? err.message : "Microphone permission denied or unavailable.";
+      setError(msg);
+      setIsListening(false);
     }
-  }, [detectPitch, initialTargetFrequency]);
+  }, [detectPitch]);
 
   useEffect(() => {
     return () => {
@@ -206,6 +202,7 @@ export function useAudioPitch(initialTargetFrequency: number = 440): AudioPitchS
     note,
     volume,
     isListening,
+    error,
     waveform,
     startListening,
     stopListening,

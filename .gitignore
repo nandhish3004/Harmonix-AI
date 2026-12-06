@@ -32,3 +32,13 @@ next-env.d.ts
 
 .vercel
 .env*
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Android / Capacitor local build artifacts
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties

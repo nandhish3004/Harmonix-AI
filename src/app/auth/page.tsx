@@ -24,8 +24,33 @@ export default function AuthPage() {
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isGoogleLoading, setIsGoogleLoading] = useState<boolean>(false);
+  const [rememberFast, setRememberFast] = useState<boolean>(true);
 
   const supabase = createClient();
+
+  const persistFastLaunch = () => {
+    if (typeof window === "undefined") return;
+    if (rememberFast) {
+      localStorage.setItem("harmonix_skip_intro", "1");
+    } else {
+      localStorage.removeItem("harmonix_skip_intro");
+    }
+  };
+
+  const getNextRoute = (): string => {
+    if (typeof window === "undefined") return "/scan";
+    const raw = new URLSearchParams(window.location.search).get("redirectTo") || "";
+    if (raw.startsWith("/") && !raw.startsWith("//")) return raw;
+    return "/scan";
+  };
+
+  const handleGuestContinue = () => {
+    persistFastLaunch();
+    if (typeof document !== "undefined") {
+      document.cookie = "harmonix_guest=1; path=/; max-age=86400; SameSite=Lax";
+    }
+    router.push(getNextRoute());
+  };
 
   const handleEmailAuth = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -57,7 +82,8 @@ export default function AuthPage() {
         }
 
         if (data.session) {
-          router.push("/scan");
+          persistFastLaunch();
+          router.push(getNextRoute());
         }
       } else {
         const savedLang = typeof window !== "undefined" ? localStorage.getItem("harmonix_lang") || "en" : "en";
@@ -78,7 +104,8 @@ export default function AuthPage() {
         }
 
         if (data.session) {
-          router.push("/scan");
+          persistFastLaunch();
+          router.push(getNextRoute());
         } else {
           setSuccessMsg("Account registered. Check your email for verification confirmation or sign in directly.");
           setTab("signin");
@@ -93,6 +120,7 @@ export default function AuthPage() {
   };
 
   const handleGoogleSignIn = async () => {
+    persistFastLaunch();
     setErrorMsg(null);
     setIsGoogleLoading(true);
     try {
@@ -283,6 +311,25 @@ export default function AuthPage() {
             <span>{tab === "signin" ? "Sign In →" : "Create Account →"}</span>
           </HudButton>
         </form>
+
+        <label className="flex items-center gap-2.5 text-xs text-slate-600 dark:text-[#8C999A] cursor-pointer select-none px-1">
+          <input
+            type="checkbox"
+            checked={rememberFast}
+            onChange={(e) => setRememberFast(e.target.checked)}
+            className="w-4 h-4 rounded border-slate-300 dark:border-[#294044] accent-sky-600 dark:accent-[#0EB29A]"
+          />
+          <span>Remember device (Skip intro next time)</span>
+        </label>
+
+        <Button
+          variant="secondary"
+          size="md"
+          width="100%"
+          label="Continue as Guest (Offline / Demo Mode)"
+          onClick={handleGuestContinue}
+          className="w-full"
+        />
       </div>
 
       {/* Footer Info */}

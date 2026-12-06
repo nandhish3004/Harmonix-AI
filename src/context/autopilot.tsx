@@ -9,7 +9,7 @@ import React, {
   useState,
 } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { Bot, Play, Square } from "lucide-react";
+import { Bot, Square } from "lucide-react";
 import { speak, cancelSpeech } from "@/utils/voice";
 
 export const AUTOPILOT_ROUTES = [
@@ -30,7 +30,7 @@ const STEP_NAMES = [
   "Scanning the board",
   "Choosing material",
   "Live AR view",
-  "Listening for its note",
+  "Checking vibration",
   "Picking vibration shape",
   "Checking part safety",
   "Computing stress",
@@ -67,59 +67,40 @@ export const AutopilotProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
 
   const stop = useCallback(() => {
-    window.sessionStorage.removeItem(KEY);
+    window.sessionStorage.setItem(KEY, "0");
     setEnabled(false);
     cancelSpeech();
   }, []);
 
   const stepIdx = AUTOPILOT_ROUTES.indexOf(pathname);
   const showActiveBar = enabled && stepIdx >= 0;
-  const showQuickStartPill = !enabled && stepIdx >= 0 && stepIdx < AUTOPILOT_ROUTES.length - 1;
 
   return (
     <AutopilotContext.Provider value={{ enabled, start, stop }}>
       {children}
       {showActiveBar && (
-        <div className="fixed left-0 right-0 bottom-[70px] z-40 pointer-events-none">
+        <div className="fixed left-0 right-0 bottom-[68px] z-40 pointer-events-none">
           <div className="max-w-[440px] mx-auto px-3">
-            <div className="pointer-events-auto flex items-center gap-2.5 rounded-2xl bg-slate-900 dark:bg-[#15282C] text-white shadow-xl px-3.5 py-2.5 border border-slate-700 dark:border-[#294044]">
-              <span className="relative flex h-8 w-8 items-center justify-center rounded-full bg-sky-600 dark:bg-[#0EB29A]">
+            <div className="pointer-events-auto flex items-center gap-2.5 rounded-2xl bg-slate-900 dark:bg-[#15282C] text-white shadow-xl px-3.5 py-2 border border-slate-700 dark:border-[#294044]">
+              <span className="relative flex h-7 w-7 items-center justify-center rounded-full bg-sky-600 dark:bg-[#0EB29A]">
                 <Bot className="w-4 h-4 text-white dark:text-[#0D191C]" />
-                <span className="absolute inset-0 rounded-full bg-sky-400/40 animate-ping" />
               </span>
               <div className="flex-1 min-w-0 leading-tight">
                 <div className="text-[10px] font-semibold text-sky-300 dark:text-[#0EB29A]">
-                  AI AUTOPILOT · STEP {stepIdx + 1}/10
+                  AI AUTO · {stepIdx + 1}/10
                 </div>
-                <div className="text-sm font-bold truncate">{STEP_NAMES[stepIdx]}…</div>
+                <div className="text-xs font-bold truncate">{STEP_NAMES[stepIdx]}</div>
               </div>
               <button
                 onClick={() => {
                   stop();
                   router.refresh();
                 }}
-                className="flex items-center gap-1 text-xs font-bold px-3 py-1.5 rounded-full bg-white/15 hover:bg-white/25"
+                className="flex items-center gap-1 text-xs font-bold px-3 min-h-[36px] rounded-full bg-white/15 hover:bg-white/25"
               >
-                <Square className="w-3 h-3" /> Pause
+                <Square className="w-3 h-3" /> Manual
               </button>
             </div>
-          </div>
-        </div>
-      )}
-      {showQuickStartPill && (
-        <div className="fixed left-0 right-0 bottom-[70px] z-40 pointer-events-none">
-          <div className="max-w-[440px] mx-auto px-3 flex justify-end">
-            <button
-              type="button"
-              onClick={() => {
-                start();
-                narrate("AI autopilot enabled. Completing the inspection for you.");
-              }}
-              className="pointer-events-auto flex items-center gap-1.5 rounded-full bg-slate-900/95 dark:bg-[#0EB29A] text-white dark:text-[#0D191C] shadow-lg px-3.5 py-2 text-xs font-bold border border-slate-700/80 dark:border-[#0EB29A] hover:scale-105 active:scale-95 transition-transform"
-            >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              <span>Let AI Finish All Steps</span>
-            </button>
           </div>
         </div>
       )}
