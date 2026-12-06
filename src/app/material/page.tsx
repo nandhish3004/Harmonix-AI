@@ -17,7 +17,55 @@ import {
   getStoredCalibration,
   getStoredSurfaceProfile,
 } from "@/utils/visualInspection";
+import { MATERIAL_CONSTANTS, MaterialData } from "@/utils/physics";
 import { useAutoAdvance } from "@/context/autopilot";
+
+const MATERIAL_MAP: Record<"fr4" | "al6061" | "steel" | "acrylic", MaterialData> = {
+  fr4: {
+    id: "fr4",
+    name: "FR-4 Circuit Board",
+    code: "PCB-FR4",
+    category: "CIRCUIT SUBSTRATE",
+    youngsModulusGpa: 24.0,
+    densityKgM3: 1850,
+    poissonRatio: 0.12,
+    acousticSpeedMs: 3600,
+    ...MATERIAL_CONSTANTS.fr4,
+  },
+  al6061: {
+    id: "al6061",
+    name: "Al 6061-T6 Alloy",
+    code: "AL-6061",
+    category: "AEROSPACE ALLOY",
+    youngsModulusGpa: 68.9,
+    densityKgM3: 2700,
+    poissonRatio: 0.33,
+    acousticSpeedMs: 5050,
+    ...MATERIAL_CONSTANTS.al6061,
+  },
+  steel: {
+    id: "steel",
+    name: "Steel AISI 1018",
+    code: "AISI-1018",
+    category: "FERROUS ALLOY",
+    youngsModulusGpa: 200.0,
+    densityKgM3: 7850,
+    poissonRatio: 0.29,
+    acousticSpeedMs: 5120,
+    ...MATERIAL_CONSTANTS.steel,
+  },
+  acrylic: {
+    id: "acrylic",
+    name: "Polymer / Phone Case",
+    code: "PMMA-PC",
+    category: "POLYMER",
+    youngsModulusGpa: 3.2,
+    densityKgM3: 1180,
+    poissonRatio: 0.37,
+    acousticSpeedMs: 2730,
+    ...MATERIAL_CONSTANTS.acrylic,
+  },
+};
 
 interface ProfileOption {
   id: "fr4" | "al6061" | "steel" | "acrylic";
@@ -170,10 +218,15 @@ export default function SurfaceProfilePage() {
     if (typeof window === "undefined") return;
     localStorage.setItem("harmonix_surface_id", selectedId);
     localStorage.setItem("harmonix_tolerances", JSON.stringify(selectedProfile.defaultTolerances));
+    localStorage.setItem("harmonix_material", JSON.stringify(MATERIAL_MAP[selectedId]));
+    localStorage.setItem(
+      "harmonix_thickness",
+      selectedId === "al6061" || selectedId === "steel" ? "3.0" : "1.6"
+    );
   }, [selectedId, selectedProfile]);
 
   const handleConfirm = () => {
-    router.push("/measure");
+    router.push("/viewport");
   };
 
   useAutoAdvance(aiReady, 2200, () => handleConfirm());
@@ -285,7 +338,16 @@ export default function SurfaceProfilePage() {
           </div>
         </div>
 
-        <div className="pt-1 mt-auto">
+        <div className="pt-1 mt-auto grid grid-cols-2 gap-2.5">
+          <HudButton
+            variant="secondary"
+            size="lg"
+            fullWidth
+            onClick={() => router.push("/measure")}
+            className="flex items-center justify-center gap-1.5 text-xs"
+          >
+            <span>Measure &amp; Defect CV</span>
+          </HudButton>
           <HudButton
             variant="primary"
             size="lg"
@@ -293,7 +355,7 @@ export default function SurfaceProfilePage() {
             onClick={handleConfirm}
             className="flex items-center justify-center gap-2"
           >
-            <span>Next: Dimensions &amp; Scale</span>
+            <span>3D AR Grains</span>
             <ArrowRight className="w-4 h-4" />
           </HudButton>
         </div>

@@ -1348,24 +1348,33 @@ export default function WorkpieceScanPage() {
                   </button>
                 </div>
               </div>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-4 gap-2">
                 <HudButton
                   variant="secondary"
                   size="lg"
                   fullWidth
                   onClick={() => handleConfirmAndProceed("/material")}
-                  className="col-span-1 text-xs"
+                  className="col-span-1 text-[11px] px-1"
                 >
-                  <span>Profile</span>
+                  <span>Material</span>
+                </HudButton>
+                <HudButton
+                  variant="secondary"
+                  size="lg"
+                  fullWidth
+                  onClick={() => handleConfirmAndProceed("/measure")}
+                  className="col-span-1 text-[11px] px-1"
+                >
+                  <span>Measure</span>
                 </HudButton>
                 <HudButton
                   variant="primary"
                   size="lg"
                   fullWidth
-                  onClick={() => handleConfirmAndProceed("/measure")}
-                  className="col-span-2 flex items-center justify-center gap-2"
+                  onClick={() => handleConfirmAndProceed("/viewport")}
+                  className="col-span-2 flex items-center justify-center gap-1.5"
                 >
-                  <span>Measure &amp; Inspect</span>
+                  <span>3D AR Grains</span>
                   <ArrowRight className="w-4 h-4" />
                 </HudButton>
               </div>

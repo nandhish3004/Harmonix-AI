@@ -119,27 +119,27 @@ export default function MeasurePage() {
   return (
     <div className="min-h-dvh pb-28 bg-slate-50 dark:bg-[#0D191C] text-slate-900 dark:text-[#F5FDFF]">
       <HudHeader
-        step="04"
+        step="05"
         title="Dimensional Metrology"
         subtitle={
           geometry.calibrated && geometry.width_mm && geometry.height_mm
             ? `${geometry.width_mm.toFixed(1)} × ${geometry.height_mm.toFixed(1)} mm · ${calibration.refLabel}`
             : `${geometry.width_px.toFixed(0)} × ${geometry.height_px.toFixed(0)} px · Uncalibrated scale`
         }
-        backHref="/material"
+        backHref="/viewport"
       />
 
       <main className="px-4 py-4 max-w-2xl mx-auto space-y-4">
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 dark:text-[#8C999A]">
             <span className="uppercase tracking-wider">{surfaceName}</span>
-            <span>Step 4 of 6 · Scale & Geometry</span>
+            <span>Step 5 of 12 · Scale & Geometry</span>
           </div>
           <ProgressBar
-            label="Step 4 of 6: Scale & Geometry"
+            label="Step 5 of 12: Scale & Geometry"
             isLabelHidden
-            value={4}
-            max={6}
+            value={5}
+            max={12}
             variant={geometry.calibrated ? "success" : "warning"}
           />
         </div>

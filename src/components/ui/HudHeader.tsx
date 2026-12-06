@@ -3,14 +3,19 @@
 import React from "react";
 import { useRouter } from "next/navigation";
 import {
+  Activity,
   ArrowLeft,
   Eye,
   FileText,
+  Flame,
+  Grid3X3,
   Layers,
   Ruler,
   ScanLine,
+  ShieldCheck,
   Sliders,
   Sparkles,
+  Stethoscope,
 } from "lucide-react";
 import { ThemeToggle } from "@/components/ui/ThemeToggle";
 import { VoiceToggle } from "@/components/ui/VoiceToggle";
@@ -33,11 +38,17 @@ interface HudHeaderProps {
 /** Plain-English titles + crisp Lucide icons for every screen (no emojis). */
 const FRIENDLY: Record<number, { Icon: React.ElementType; title: string; tip: string }> = {
   1: { Icon: Sliders, title: "Sensor Ready", tip: "Camera & AI check" },
-  2: { Icon: ScanLine, title: "Workpiece Scan", tip: "Auto-lock corners & scale" },
-  3: { Icon: Layers, title: "Surface Profile", tip: "AI material & finish match" },
-  4: { Icon: Ruler, title: "Dimensional Metrology", tip: "Scale, angles & tolerances" },
-  5: { Icon: Sparkles, title: "Defect Inspection", tip: "OpenCV CIE-LAB & morphology scan" },
-  6: { Icon: FileText, title: "Visual Report", tip: "Export measured QC results" },
+  2: { Icon: ScanLine, title: "Board Scan", tip: "Auto-lock corners & scale" },
+  3: { Icon: Layers, title: "Material Check", tip: "AI material & profile match" },
+  4: { Icon: Eye, title: "3D AR Grains", tip: "Live Chladni overlay" },
+  5: { Icon: Ruler, title: "Dimensional Metrology", tip: "Scale, angles & tolerances" },
+  6: { Icon: Sparkles, title: "Defect Inspection", tip: "OpenCV CIE-LAB & morphology scan" },
+  7: { Icon: Activity, title: "Vibration Check", tip: "Support & load" },
+  8: { Icon: Grid3X3, title: "Chladni Modes", tip: "Eigenmodes & grains" },
+  9: { Icon: ShieldCheck, title: "Part Safety", tip: "Safe placement" },
+  10: { Icon: Flame, title: "Stress Map", tip: "Peak load" },
+  11: { Icon: Stethoscope, title: "Health Check", tip: "NDT damage scan" },
+  12: { Icon: FileText, title: "Final Report", tip: "Save & share" },
 };
 
 function parseStep(step?: string): number | null {
@@ -45,7 +56,7 @@ function parseStep(step?: string): number | null {
   const m = step.match(/(\d{1,2})/);
   if (!m) return null;
   const n = parseInt(m[1], 10);
-  return n >= 1 && n <= 6 ? n : null;
+  return n >= 1 && n <= 12 ? n : null;
 }
 
 export const HudHeader: React.FC<HudHeaderProps> = ({
@@ -101,7 +112,7 @@ export const HudHeader: React.FC<HudHeaderProps> = ({
           <div className="min-w-0 flex-1">
             {stepNum && (
               <span className="block text-[10px] tracking-wide text-sky-600 dark:text-[#0EB29A] font-semibold leading-tight">
-                Step {stepNum} of 6
+                Step {stepNum} of 12
               </span>
             )}
             <h1 className="text-base sm:text-lg font-extrabold leading-tight text-slate-900 dark:text-[#F5FDFF] flex items-center gap-1.5 min-w-0">
@@ -139,10 +150,10 @@ export const HudHeader: React.FC<HudHeaderProps> = ({
       {stepNum && (
         <div className="mt-2.5">
           <ProgressBar
-            label={`Inspection progress: step ${stepNum} of 6`}
+            label={`Inspection progress: step ${stepNum} of 12`}
             isLabelHidden
             value={stepNum}
-            max={6}
+            max={12}
             variant="accent"
           />
         </div>

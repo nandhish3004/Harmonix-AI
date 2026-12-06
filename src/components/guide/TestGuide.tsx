@@ -27,16 +27,27 @@ export type GuideKind =
   | "material"
   | "measure"
   | "inspect"
+  | "tap"
   | "ar"
+  | "twin"
+  | "modes"
+  | "safety"
+  | "stress"
+  | "health"
   | "export";
 
 const ROUTE_KIND: Record<string, GuideKind> = {
   "/setup": "setup",
   "/scan": "scan",
   "/material": "material",
+  "/viewport": "ar",
   "/measure": "measure",
   "/inspect": "inspect",
-  "/viewport": "ar",
+  "/tuner": "twin",
+  "/modes": "modes",
+  "/safety": "safety",
+  "/stress": "stress",
+  "/defects": "health",
   "/export": "export",
 };
 
@@ -202,6 +213,27 @@ export const Placement3DCanvas: React.FC<{ kind: GuideKind }> = ({ kind }) => {
         ctx.arc(lx, ly, 10 + Math.sin(t * 3) * 2, 0, Math.PI * 2);
         ctx.fillStyle = "#FBBF24";
         ctx.fill();
+      } else if (kind === "twin" || kind === "modes" || kind === "safety" || kind === "stress") {
+        // 3D Standoff pillars at corners + 3D animated Chladni plate mesh
+        for (const [sx, sz] of [[-46, -32], [46, -32], [46, 32], [-46, 32]]) {
+          drawSlab(sx, 0, sz, 10, 14, 10, "#818CF8", "#4F46E5");
+        }
+        const cols = 8, rows = 6;
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const u0 = c / cols, u1 = (c + 1) / cols;
+            const v0 = r / rows, v1 = (r + 1) / rows;
+            const zAt = (u: number, v: number) =>
+              16 + 11 * Math.sin(t * 3.5) * Math.sin(2 * Math.PI * u) * Math.sin(2 * Math.PI * v);
+            const p00 = proj((u0 - 0.5) * 120, zAt(u0, v0), (v0 - 0.5) * 86);
+            const p10 = proj((u1 - 0.5) * 120, zAt(u1, v0), (v0 - 0.5) * 86);
+            const p11 = proj((u1 - 0.5) * 120, zAt(u1, v1), (v1 - 0.5) * 86);
+            const p01 = proj((u0 - 0.5) * 120, zAt(u0, v1), (v1 - 0.5) * 86);
+            const amp = Math.abs(Math.sin(2 * Math.PI * ((u0 + u1) / 2)) * Math.sin(2 * Math.PI * ((v0 + v1) / 2)));
+            const hue = kind === "stress" ? 10 + (1 - amp) * 120 : 175 - amp * 155;
+            fillPoly([p00, p10, p11, p01], `hsla(${hue}, 82%, 52%, 0.85)`, "rgba(255,255,255,0.22)");
+          }
+        }
       } else if (kind === "measure" || kind === "inspect") {
         // metrology & defect scan visual: flat workpiece with laser caliper & inspection scan line
         drawSlab(0, 2, 0, 120, 7, 86, "#1E293B", "#0F172A");
@@ -236,7 +268,7 @@ export const Placement3DCanvas: React.FC<{ kind: GuideKind }> = ({ kind }) => {
   return <canvas ref={canvasRef} className="w-full h-[210px] block bg-[#0B161A]" />;
 };
 
-const GUIDES: Record<"setup" | "scan" | "measure" | "inspect" | "ar", { Icon: React.ElementType; title: string; cta: string; steps: string[] }> = {
+const GUIDES: Record<"setup" | "scan" | "measure" | "inspect" | "tap" | "ar" | "safety" | "health", { Icon: React.ElementType; title: string; cta: string; steps: string[] }> = {
   setup: {
     Icon: Sliders,
     title: "Optical Calibration",
@@ -275,13 +307,37 @@ const GUIDES: Record<"setup" | "scan" | "measure" | "inspect" | "ar", { Icon: Re
       "Tap any bounding box to inspect defect metrics and verdict.",
     ],
   },
+  tap: {
+    Icon: Mic,
+    title: "Vibration Check",
+    cta: "Start",
+    steps: ["Place item on foam or corner supports matching your setup."],
+  },
   ar: {
     Icon: Eye,
-    title: "Live AR Overlay",
+    title: "3D AR Chladni Grains",
     cta: "Open AR",
     steps: [
-      "Hold the phone steady above the item.",
-      "Lock the quad to freeze perspective dimensions and glare overlay.",
+      "Hold the phone 30 cm above the item.",
+      "Switch between AR, 3D orbit mesh, and Chladni sand grains.",
+    ],
+  },
+  safety: {
+    Icon: ShieldCheck,
+    title: "Part Safety",
+    cta: "Check parts",
+    steps: [
+      "Green spots are calm; red zones shake most.",
+      "Place supports at green spots to protect parts.",
+    ],
+  },
+  health: {
+    Icon: Stethoscope,
+    title: "Health Check",
+    cta: "Run check",
+    steps: [
+      "Keep item steady at room temperature.",
+      "AI checks surface and structure for any damage.",
     ],
   },
 };

@@ -40,13 +40,18 @@ export async function updateSession(request: NextRequest) {
 
   // Diagnostic routes to protect
   const diagnosticRoutes = [
-    "/setup",
     "/scan",
-    "/material",
+    "/viewport",
     "/measure",
     "/inspect",
-    "/viewport",
+    "/modes",
+    "/safety",
+    "/stress",
+    "/defects",
     "/export",
+    "/setup",
+    "/material",
+    "/tuner",
   ];
 
   const pathname = request.nextUrl.pathname;

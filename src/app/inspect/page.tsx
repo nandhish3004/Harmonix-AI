@@ -215,7 +215,7 @@ export default function InspectPage() {
   return (
     <div className="min-h-dvh pb-28 bg-slate-50 dark:bg-[#0D191C] text-slate-900 dark:text-[#F5FDFF]">
       <HudHeader
-        step="05"
+        step="06"
         title="Surface Defect Inspection"
         subtitle={
           result
@@ -229,13 +229,13 @@ export default function InspectPage() {
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 dark:text-[#8C999A]">
             <span className="uppercase tracking-wider">{surfaceName}</span>
-            <span>Step 5 of 6 · Optical Defect Scan</span>
+            <span>Step 6 of 12 · Optical Defect Scan</span>
           </div>
           <ProgressBar
-            label="Step 5 of 6: Optical Defect Scan"
+            label="Step 6 of 12: Optical Defect Scan"
             isLabelHidden
-            value={5}
-            max={6}
+            value={6}
+            max={12}
             variant={!result ? "accent" : verdictPass ? "success" : "error"}
           />
         </div>
@@ -633,12 +633,15 @@ export default function InspectPage() {
           </ChamferedCard>
         )}
 
-        <div className="grid grid-cols-2 gap-2.5">
-          <HudButton variant="secondary" onClick={() => router.push("/viewport")}>
-            <Eye className="w-4 h-4" /> Live AR Overlay
+        <div className="grid grid-cols-3 gap-2">
+          <HudButton variant="secondary" size="sm" onClick={() => router.push("/viewport")}>
+            <Eye className="w-4 h-4" /> 3D AR Grains
           </HudButton>
-          <HudButton variant="primary" onClick={() => router.push("/export")}>
-            <span>Export Report</span>
+          <HudButton variant="secondary" size="sm" onClick={() => router.push("/tuner")}>
+            Vibration Tests
+          </HudButton>
+          <HudButton variant="primary" size="sm" onClick={() => router.push("/export")}>
+            <span>Report</span>
             <ArrowRight className="w-4 h-4" />
           </HudButton>
         </div>

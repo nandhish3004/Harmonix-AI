@@ -16,18 +16,30 @@ export const AUTOPILOT_ROUTES = [
   "/setup",
   "/scan",
   "/material",
+  "/viewport",
   "/measure",
   "/inspect",
+  "/tuner",
+  "/modes",
+  "/safety",
+  "/stress",
+  "/defects",
   "/export",
 ];
 
 const STEP_NAMES = [
   "Getting ready",
-  "Scanning workpiece",
-  "Surface profile",
-  "Dimensions & calibration",
-  "Surface defect scan",
-  "Building visual report",
+  "Scanning the board",
+  "Choosing material",
+  "3D AR Chladni grains",
+  "Dimensional metrology",
+  "OpenCV defect scan",
+  "Checking vibration",
+  "Picking Chladni modes",
+  "Checking part safety",
+  "Computing stress",
+  "Health check",
+  "Building your report",
 ];
 
 const KEY = "harmonix_autopilot";
@@ -79,7 +91,7 @@ export const AutopilotProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               </span>
               <div className="flex-1 min-w-0 leading-tight">
                 <div className="text-[10px] font-semibold text-sky-300 dark:text-[#0EB29A]">
-                  AI AUTO · {stepIdx + 1}/6
+                  AI AUTO · {stepIdx + 1}/{AUTOPILOT_ROUTES.length}
                 </div>
                 <div className="text-xs font-bold truncate">{STEP_NAMES[stepIdx]}</div>
               </div>

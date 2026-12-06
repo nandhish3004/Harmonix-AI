@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test": "node --test tests/visualInspection.test.ts"
+    "test": "node --test tests/visualInspection.test.ts tests/physics.test.ts tests/audioAnalysis.test.ts"
   },
   "dependencies": {
     "@astryxdesign/core": "^0.7.17",
