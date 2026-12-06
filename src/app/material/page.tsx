@@ -4,89 +4,32 @@ import React, { useState, useEffect, useMemo } from "react";
 import { useRouter } from "next/navigation";
 import { Check, ArrowRight, Cpu, Box, Shield, Layers, Sparkles } from "lucide-react";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
-import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { SelectableCard } from "@astryxdesign/core/SelectableCard";
 import { HudHeader } from "@/components/ui/HudHeader";
 import { HudButton } from "@/components/ui/HudButton";
 import { HudBadge } from "@/components/ui/HudBadge";
 import { classifyMaterialVision } from "@/utils/aiClient";
 import {
-  computeEigenfrequencyHz,
-  computeFlexuralRigidity,
-  getStoredBoundaryCondition,
-  getStoredMassRatio,
-  getStoredPlateGeometry,
-  MATERIAL_CONSTANTS,
-  MaterialData,
-} from "@/utils/physics";
+  SURFACE_PROFILES,
+  SurfaceProfile,
+  computeQuadGeometry,
+  getStoredBoundary,
+  getStoredCalibration,
+  getStoredSurfaceProfile,
+} from "@/utils/visualInspection";
 import { useAutoAdvance } from "@/context/autopilot";
-import { getUiCopy } from "@/utils/i18n";
 
-interface MaterialConfig extends MaterialData {
+interface ProfileOption {
+  id: "fr4" | "al6061" | "steel" | "acrylic";
   Icon: React.ElementType;
-  spec: string;
+  profile: SurfaceProfile;
 }
 
-const MATERIALS: MaterialConfig[] = [
-  {
-    id: "fr4",
-    Icon: Cpu,
-    name: "FR-4 Circuit Board",
-    code: "PCB-FR4",
-    category: "CIRCUIT SUBSTRATE",
-    youngsModulusGpa: 24.0,
-    densityKgM3: 1850,
-    poissonRatio: 0.12,
-    acousticSpeedMs: 3600,
-    spec: "Medium stiffness · Light",
-    ...MATERIAL_CONSTANTS.fr4,
-  },
-  {
-    id: "al6061",
-    Icon: Box,
-    name: "Al 6061-T6 Alloy",
-    code: "AL-6061",
-    category: "AEROSPACE ALLOY",
-    youngsModulusGpa: 68.9,
-    densityKgM3: 2700,
-    poissonRatio: 0.33,
-    acousticSpeedMs: 5050,
-    spec: "High stiffness · Medium weight",
-    ...MATERIAL_CONSTANTS.al6061,
-  },
-  {
-    id: "steel",
-    Icon: Shield,
-    name: "Steel AISI 1018",
-    code: "AISI-1018",
-    category: "FERROUS ALLOY",
-    youngsModulusGpa: 200.0,
-    densityKgM3: 7850,
-    poissonRatio: 0.29,
-    acousticSpeedMs: 5120,
-    spec: "Very stiff · Heavy",
-    ...MATERIAL_CONSTANTS.steel,
-  },
-  {
-    id: "acrylic",
-    Icon: Layers,
-    name: "Polymer / Phone Case",
-    code: "PMMA-PC",
-    category: "POLYMER",
-    youngsModulusGpa: 3.2,
-    densityKgM3: 1180,
-    poissonRatio: 0.37,
-    acousticSpeedMs: 2730,
-    spec: "Flexible · Very light",
-    ...MATERIAL_CONSTANTS.acrylic,
-  },
-];
-
-const THICKNESS_PRESETS = [
-  { mm: 0.8, sub: "0.8 mm" },
-  { mm: 1.6, sub: "1.6 mm" },
-  { mm: 3.0, sub: "3.0 mm" },
-  { mm: 5.0, sub: "5.0 mm" },
+const PROFILE_OPTIONS: ProfileOption[] = [
+  { id: "fr4", Icon: Cpu, profile: SURFACE_PROFILES.fr4 },
+  { id: "al6061", Icon: Box, profile: SURFACE_PROFILES.al6061 },
+  { id: "steel", Icon: Shield, profile: SURFACE_PROFILES.steel },
+  { id: "acrylic", Icon: Layers, profile: SURFACE_PROFILES.acrylic },
 ];
 
 function extract12OpticalFeatures(ctx: CanvasRenderingContext2D, S: number): number[] {
@@ -148,28 +91,40 @@ function extract12OpticalFeatures(ctx: CanvasRenderingContext2D, S: number): num
   ];
 }
 
-export default function MaterialSelectionPage() {
+export default function SurfaceProfilePage() {
   const router = useRouter();
-  const [selectedMaterialId, setSelectedMaterialId] = useState<string>("fr4");
-  const [thicknessMm, setThicknessMm] = useState<number>(1.6);
-  const [geo, setGeo] = useState<{ areaMm2: number; aspectRatio: number }>({ areaMm2: 14250, aspectRatio: 1.2 });
+  const [selectedId, setSelectedId] = useState<"fr4" | "al6061" | "steel" | "acrylic">(() => {
+    const stored = getStoredSurfaceProfile().id;
+    return stored === "fr4" || stored === "al6061" || stored === "steel" || stored === "acrylic"
+      ? stored
+      : "fr4";
+  });
   const [thumbUrl, setThumbUrl] = useState<string | null>(null);
   const [aiTag, setAiTag] = useState<string>("ANALYSING");
   const [aiConf, setAiConf] = useState<number>(92);
   const [aiReady, setAiReady] = useState<boolean>(false);
+  const [dimSummary, setDimSummary] = useState<string>("Uncalibrated · Aspect 1.00:1");
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    setGeo(getStoredPlateGeometry());
+    const quad = getStoredBoundary();
+    const cal = getStoredCalibration();
+    const geom = computeQuadGeometry(quad, cal.calibrated ? cal.mmPerPx : null);
+    setDimSummary(
+      geom.calibrated && geom.width_mm && geom.height_mm
+        ? `${geom.width_mm.toFixed(1)} × ${geom.height_mm.toFixed(1)} mm (${Math.round(geom.area_mm2 ?? 0)} mm²)`
+        : `${Math.round(geom.width_px)} × ${Math.round(geom.height_px)} px · Aspect ${geom.aspect_ratio.toFixed(2)}:1`
+    );
 
     const hf = localStorage.getItem("harmonix_hf_material");
     const hfLabel = localStorage.getItem("harmonix_hf_material_label");
-    const thumb = localStorage.getItem("harmonix_scan_thumb");
+    const thumb =
+      localStorage.getItem("harmonix_scan_warped") ||
+      localStorage.getItem("harmonix_scan_thumb");
     if (thumb) setThumbUrl(thumb);
 
     const applyGuess = (id: "fr4" | "al6061" | "steel" | "acrylic", tag: string, conf: number) => {
-      setSelectedMaterialId(id);
-      setThicknessMm(id === "fr4" || id === "acrylic" ? 1.6 : 3.0);
+      setSelectedId(id);
       setAiTag(tag);
       setAiConf(conf);
       setAiReady(true);
@@ -184,7 +139,7 @@ export default function MaterialSelectionPage() {
       if (hf && (hf === "fr4" || hf === "al6061" || hf === "steel" || hf === "acrylic")) {
         applyGuess(hf, `VISION: ${(hfLabel ?? hf).toUpperCase()}`, 90);
       } else {
-        applyGuess("fr4", "DEFAULT: FR4", 84);
+        applyGuess("fr4", "DEFAULT PROFILE: FR-4", 84);
       }
       return;
     }
@@ -197,47 +152,38 @@ export default function MaterialSelectionPage() {
       c.height = S;
       const ctx = c.getContext("2d");
       if (!ctx) {
-        applyGuess("fr4", "DEFAULT: FR4", 84);
+        applyGuess("fr4", "DEFAULT PROFILE: FR-4", 84);
         return;
       }
       ctx.drawImage(img, 0, 0, S, S);
       const feats = extract12OpticalFeatures(ctx, S);
       const res = await classifyMaterialVision(feats);
-      applyGuess(res.materialId, "AI Material Match", Math.round(res.confidence));
+      applyGuess(res.materialId, "MaterialVisionNet-32k Match", Math.round(res.confidence));
     };
-    img.onerror = () => applyGuess("fr4", "DEFAULT: FR4", 84);
+    img.onerror = () => applyGuess("fr4", "DEFAULT PROFILE: FR-4", 84);
     img.src = thumb;
   }, []);
 
-  const selected = MATERIALS.find((m) => m.id === selectedMaterialId) || MATERIALS[0];
+  const selectedProfile = useMemo(() => SURFACE_PROFILES[selectedId], [selectedId]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    localStorage.setItem("harmonix_material", JSON.stringify(selected));
-    localStorage.setItem("harmonix_thickness", String(thicknessMm));
-  }, [selected, thicknessMm]);
-
-  const liveMetrics = useMemo(() => {
-    const bc = getStoredBoundaryCondition();
-    const mu = getStoredMassRatio();
-    const f11 = computeEigenfrequencyHz(1, 1, selected, thicknessMm, geo.areaMm2, geo.aspectRatio, 0, bc, mu);
-    const rigidity = computeFlexuralRigidity(selected.youngsModulusGpa, thicknessMm, selected.poissonRatio);
-    return { f11, rigidity: rigidity.toFixed(2) };
-  }, [selected, thicknessMm, geo]);
+    localStorage.setItem("harmonix_surface_id", selectedId);
+    localStorage.setItem("harmonix_tolerances", JSON.stringify(selectedProfile.defaultTolerances));
+  }, [selectedId, selectedProfile]);
 
   const handleConfirm = () => {
-    router.push("/viewport");
+    router.push("/measure");
   };
 
-  useAutoAdvance(aiReady, 1800, () => handleConfirm());
-  const cardsCopy = getUiCopy().common.cards;
+  useAutoAdvance(aiReady, 2200, () => handleConfirm());
 
   return (
-    <div className="min-h-screen flex flex-col">
-      <HudHeader title="Material ID" step="PHASE 1 // CAPTURE" backHref="/scan" />
+    <div className="min-h-screen flex flex-col pb-24 bg-slate-50 dark:bg-[#0D191C]">
+      <HudHeader title="Surface Profile" step="03" backHref="/scan" />
 
-      <div className="p-4 space-y-3.5 flex-1 flex flex-col">
-        {/* Compact Industrial AI Telemetry Bar */}
+      <div className="p-4 max-w-2xl w-full mx-auto space-y-3.5 flex-1 flex flex-col">
+        {/* Compact Optical AI Telemetry Bar */}
         <div className="flex items-center gap-3 p-2.5 rounded-2xl bg-white dark:bg-[#15282C] border border-slate-200 dark:border-[#294044] shadow-xs">
           {thumbUrl ? (
             <img
@@ -259,23 +205,23 @@ export default function MaterialSelectionPage() {
                 {aiConf}%
               </HudBadge>
             </div>
-            <div className="text-xs font-mono font-bold text-slate-900 dark:text-[#F5FDFF] mt-0.5">
-              {cardsCopy.basePitch} ≈ {liveMetrics.f11} Hz
+            <div className="text-xs font-mono font-bold text-slate-900 dark:text-[#F5FDFF] mt-0.5 truncate">
+              {dimSummary}
             </div>
           </div>
         </div>
 
         <div className="grid grid-cols-2 gap-2.5">
-          {MATERIALS.map((mat) => {
-            const isSelected = selectedMaterialId === mat.id;
-            const MatIcon = mat.Icon;
-            const fMat = computeEigenfrequencyHz(1, 1, mat, thicknessMm, geo.areaMm2, geo.aspectRatio, 0);
+          {PROFILE_OPTIONS.map((opt) => {
+            const isSelected = selectedId === opt.id;
+            const MatIcon = opt.Icon;
+            const tol = opt.profile.defaultTolerances;
             return (
               <SelectableCard
-                key={mat.id}
-                label={mat.name}
+                key={opt.id}
+                label={opt.profile.name}
                 isSelected={isSelected}
-                onChange={() => setSelectedMaterialId(mat.id)}
+                onChange={() => setSelectedId(opt.id)}
                 elevation={isSelected ? "low" : "none"}
                 padding={3}
                 width="100%"
@@ -291,24 +237,28 @@ export default function MaterialSelectionPage() {
                       </span>
                     ) : (
                       <span className="text-[10px] font-mono font-bold text-slate-500 dark:text-[#8C999A]">
-                        {fMat} Hz
+                        {opt.profile.finish}
                       </span>
                     )}
                   </div>
                   <div>
-                    <h3 className="text-sm font-extrabold leading-tight text-slate-900 dark:text-[#F5FDFF]">{mat.name}</h3>
-                    <p className="text-[10px] font-mono text-slate-500 dark:text-[#8C999A] mt-0.5 leading-snug">{mat.spec}</p>
+                    <h3 className="text-sm font-extrabold leading-tight text-slate-900 dark:text-[#F5FDFF]">
+                      {opt.profile.name}
+                    </h3>
+                    <p className="text-[10px] font-mono text-slate-500 dark:text-[#8C999A] mt-0.5 leading-snug">
+                      {opt.profile.expectedReflectance}
+                    </p>
                   </div>
                   <div className="space-y-1 mt-auto pt-1">
                     <ProgressBar
-                      label={cardsCopy.stiffness}
-                      value={Math.max(6, Math.min(100, Math.round((mat.youngsModulusGpa / 200) * 100)))}
+                      label={`Min Uniformity (${tol.minUniformityPct}%)`}
+                      value={tol.minUniformityPct}
                       max={100}
                       variant="accent"
                     />
                     <ProgressBar
-                      label={cardsCopy.weight}
-                      value={Math.max(8, Math.min(100, Math.round((mat.densityKgM3 / 7850) * 100)))}
+                      label={`Max Glare (${tol.maxGlarePct}%)`}
+                      value={Math.min(100, tol.maxGlarePct * 4)}
                       max={100}
                       variant="warning"
                     />
@@ -319,22 +269,20 @@ export default function MaterialSelectionPage() {
           })}
         </div>
 
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs font-mono">
-            <span className="font-bold text-slate-700 dark:text-[#F5FDFF] uppercase">{cardsCopy.thickness}</span>
-            <span className="text-slate-500 dark:text-[#8C999A]">{Math.round(geo.areaMm2)} mm²</span>
+        {/* Tolerance Summary Card */}
+        <div className="p-3 rounded-2xl bg-white dark:bg-[#15282C] border border-slate-200 dark:border-[#294044] text-xs font-mono grid grid-cols-3 gap-2 text-center">
+          <div>
+            <div className="text-[10px] text-slate-500 dark:text-[#8C999A]">Max Defect</div>
+            <div className="font-bold">{selectedProfile.defaultTolerances.maxDefectMm2} mm²</div>
           </div>
-          <SegmentedControl
-            label="Plate thickness"
-            value={String(thicknessMm)}
-            onChange={(val: string) => setThicknessMm(Number(val))}
-            layout="fill"
-            size="md"
-          >
-            {THICKNESS_PRESETS.map((t) => (
-              <SegmentedControlItem key={t.mm} value={String(t.mm)} label={t.sub} />
-            ))}
-          </SegmentedControl>
+          <div>
+            <div className="text-[10px] text-slate-500 dark:text-[#8C999A]">Min Uniform</div>
+            <div className="font-bold">{selectedProfile.defaultTolerances.minUniformityPct}%</div>
+          </div>
+          <div>
+            <div className="text-[10px] text-slate-500 dark:text-[#8C999A]">Max Skew</div>
+            <div className="font-bold">±{selectedProfile.defaultTolerances.maxSquarenessDeg}°</div>
+          </div>
         </div>
 
         <div className="pt-1 mt-auto">
@@ -345,7 +293,7 @@ export default function MaterialSelectionPage() {
             onClick={handleConfirm}
             className="flex items-center justify-center gap-2"
           >
-            <span>Next: Live AR View</span>
+            <span>Next: Dimensions &amp; Scale</span>
             <ArrowRight className="w-4 h-4" />
           </HudButton>
         </div>

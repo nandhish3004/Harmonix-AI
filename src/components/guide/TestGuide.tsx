@@ -25,25 +25,18 @@ export type GuideKind =
   | "setup"
   | "scan"
   | "material"
-  | "tap"
+  | "measure"
+  | "inspect"
   | "ar"
-  | "twin"
-  | "modes"
-  | "safety"
-  | "stress"
-  | "health"
   | "export";
 
 const ROUTE_KIND: Record<string, GuideKind> = {
   "/setup": "setup",
   "/scan": "scan",
   "/material": "material",
+  "/measure": "measure",
+  "/inspect": "inspect",
   "/viewport": "ar",
-  "/tuner": "twin",
-  "/modes": "modes",
-  "/safety": "safety",
-  "/stress": "stress",
-  "/defects": "health",
   "/export": "export",
 };
 
@@ -209,37 +202,27 @@ export const Placement3DCanvas: React.FC<{ kind: GuideKind }> = ({ kind }) => {
         ctx.arc(lx, ly, 10 + Math.sin(t * 3) * 2, 0, Math.PI * 2);
         ctx.fillStyle = "#FBBF24";
         ctx.fill();
-      } else if (kind === "twin" || kind === "modes" || kind === "safety" || kind === "stress") {
-        // 3D Standoff pillars at corners
-        for (const [sx, sz] of [[-46, -32], [46, -32], [46, 32], [-46, 32]]) {
-          drawSlab(sx, 0, sz, 10, 14, 10, "#818CF8", "#4F46E5");
-        }
-        // 3D animated bending Chladni plate mesh
-        const cols = 8, rows = 6;
-        for (let r = 0; r < rows; r++) {
-          for (let c = 0; c < cols; c++) {
-            const u0 = c / cols, u1 = (c + 1) / cols;
-            const v0 = r / rows, v1 = (r + 1) / rows;
-            const zAt = (u: number, v: number) =>
-              16 + 11 * Math.sin(t * 3.5) * Math.sin(2 * Math.PI * u) * Math.sin(2 * Math.PI * v);
-            const p00 = proj((u0 - 0.5) * 120, zAt(u0, v0), (v0 - 0.5) * 86);
-            const p10 = proj((u1 - 0.5) * 120, zAt(u1, v0), (v0 - 0.5) * 86);
-            const p11 = proj((u1 - 0.5) * 120, zAt(u1, v1), (v1 - 0.5) * 86);
-            const p01 = proj((u0 - 0.5) * 120, zAt(u0, v1), (v1 - 0.5) * 86);
-            const amp = Math.abs(Math.sin(2 * Math.PI * ((u0 + u1) / 2)) * Math.sin(2 * Math.PI * ((v0 + v1) / 2)));
-            const hue = kind === "stress" ? 10 + (1 - amp) * 120 : 175 - amp * 155;
-            fillPoly([p00, p10, p11, p01], `hsla(${hue}, 82%, 52%, 0.85)`, "rgba(255,255,255,0.22)");
-          }
-        }
+      } else if (kind === "measure" || kind === "inspect") {
+        // metrology & defect scan visual: flat workpiece with laser caliper & inspection scan line
+        drawSlab(0, 2, 0, 120, 7, 86, "#1E293B", "#0F172A");
+        const scanX = -52 + ((t * 48) % 104);
+        const [x0, y0] = proj(scanX, 11, -40);
+        const [x1, y1] = proj(scanX, 11, 40);
+        ctx.strokeStyle = kind === "inspect" ? "#4ADE80" : "#0EB29A";
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        ctx.stroke();
       } else {
-        // health / export: dual 3D comparison plates
+        // export: dual 3D comparison plates
         drawSlab(-55, 2, 0, 80, 6, 72, "#15803D", "#0F3D22");
-        drawSlab(55, 2, 0, 80, 6, 72, kind === "health" ? "#991B1B" : "#0284C7", "#1E293B");
+        drawSlab(55, 2, 0, 80, 6, 72, "#0284C7", "#1E293B");
         const [rx, ry] = proj(55, 22, 0);
-        ctx.fillStyle = kind === "health" ? "#F87171" : "#4ADE80";
+        ctx.fillStyle = "#4ADE80";
         ctx.font = "bold 11px monospace";
         ctx.textAlign = "center";
-        ctx.fillText(kind === "health" ? "Δf NDT SCAN" : "AUDIT READY ✓", rx, ry);
+        ctx.fillText("QC READY ✓", rx, ry);
         ctx.textAlign = "left";
       }
 
@@ -253,58 +236,52 @@ export const Placement3DCanvas: React.FC<{ kind: GuideKind }> = ({ kind }) => {
   return <canvas ref={canvasRef} className="w-full h-[210px] block bg-[#0B161A]" />;
 };
 
-const GUIDES: Record<"setup" | "scan" | "tap" | "ar" | "safety" | "health", { Icon: React.ElementType; title: string; cta: string; steps: string[] }> = {
+const GUIDES: Record<"setup" | "scan" | "measure" | "inspect" | "ar", { Icon: React.ElementType; title: string; cta: string; steps: string[] }> = {
   setup: {
     Icon: Sliders,
-    title: "Sensor Calibration",
+    title: "Optical Calibration",
     cta: "Start check",
     steps: [
-      "Hold your phone upright and keep it steady.",
+      "Hold your phone upright and keep the lens clean.",
       "Allow camera access when prompted.",
       "Verify optical readiness to proceed.",
     ],
   },
   scan: {
     Icon: ScanLine,
-    title: "3D Scan Placement",
+    title: "Workpiece Scan",
     cta: "Start scanning",
     steps: [
       "Place the workpiece flat on a plain contrasting desk.",
-      "Hold your phone 30 cm directly above, parallel to the board.",
+      "Hold your phone 30 cm directly above, parallel to the surface.",
       "Wait for all 4 corners (P1–P4) to lock cleanly.",
     ],
   },
-  tap: {
-    Icon: Mic,
-    title: "Vibration Check",
-    cta: "Start",
-    steps: ["Place item on foam or corner supports matching your setup."],
+  measure: {
+    Icon: ScanLine,
+    title: "Scale & Geometry",
+    cta: "Calibrate scale",
+    steps: [
+      "Select a reference preset or enter a known edge length in mm.",
+      "Review width, height, corner angles, and squareness error.",
+    ],
+  },
+  inspect: {
+    Icon: ShieldCheck,
+    title: "Surface Defect Scan",
+    cta: "Run scan",
+    steps: [
+      "OpenCV inspects scratches, cracks, pits, stains, and glare.",
+      "Tap any bounding box to inspect defect metrics and verdict.",
+    ],
   },
   ar: {
     Icon: Eye,
-    title: "Live AR View",
+    title: "Live AR Overlay",
     cta: "Open AR",
     steps: [
-      "Hold the phone 30 cm above the item.",
-      "Move slowly while the overlay locks onto the corners.",
-    ],
-  },
-  safety: {
-    Icon: ShieldCheck,
-    title: "Part Safety",
-    cta: "Check parts",
-    steps: [
-      "Green spots are calm; red zones shake most.",
-      "Place supports at green spots to protect parts.",
-    ],
-  },
-  health: {
-    Icon: Stethoscope,
-    title: "Health Check",
-    cta: "Run check",
-    steps: [
-      "Keep item steady at room temperature.",
-      "AI checks surface and structure for any damage.",
+      "Hold the phone steady above the item.",
+      "Lock the quad to freeze perspective dimensions and glare overlay.",
     ],
   },
 };

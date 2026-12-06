@@ -1,18 +1,17 @@
 """
-HARMONIX-AR PyTorch + Hugging Face AI Microservice
--------------------------------------------------
-Combines three specialized, lesser-known Hugging Face & PyTorch models:
-1. Vision: facebook/dinov2-small (Self-Supervised Vision Transformer) for
-   patch-level foreground workpiece segmentation & P1-P4 quad extraction.
-2. Audio NDT: MIT/ast-finetuned-audioset-10-10-0.4593 (Audio Spectrogram Transformer)
-   for tap-test acoustic resonance & anomaly feature extraction.
-3. Physics: PyTorch Physics-Informed Modal Surrogate (PINN) that computes
-   standing-wave nodal fields & virtual standoff damping effects.
+HARMONIX-AR OpenCV + PyTorch Visual Inspection Microservice
+----------------------------------------------------------
+Pure Vision Metrology & Surface Defect Inspection:
+1. Boundary & Corner Alignment: DocQuadNet-256 (NCNN) + EdgeSnap + Hough-Orthogonal + DocAligner + DINOv2-Small
+2. Visual Metrology & Defect Inspection: OpenCV perspective rectification, reference-calibrated dimensions,
+   CIE-LAB uniformity/glare analysis, and multi-morphology defect detection
+3. Material Surface Classifier: MaterialVisionNet-32k
 """
 
 from __future__ import annotations
 
 import io
+import json
 import math
 import os
 import sys
@@ -23,13 +22,12 @@ import cv2
 import numpy as np
 import scipy.ndimage as ndi
 import torch
-import torch.nn as nn
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, ImageOps
 from pydantic import BaseModel
 
-app = FastAPI(title="HARMONIX-AR Production AI Engine", version="2.0.0")
+app = FastAPI(title="HARMONIX-AR Visual Inspection Engine", version="3.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -45,8 +43,6 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 _docaligner_model = None
 _dinov2_processor = None
 _dinov2_model = None
-_ast_extractor = None
-_ast_model = None
 _face_cascade = None
 _board_quad_net = None
 _human_seg_model = None
@@ -119,82 +115,14 @@ def get_dinov2():
     return _dinov2_processor, _dinov2_model
 
 
-def get_ast():
-    global _ast_extractor, _ast_model
-    if _ast_model is None:
-        from transformers import ASTFeatureExtractor, ASTForAudioClassification
-
-        model_id = "MIT/ast-finetuned-audioset-10-10-0.4593"
-        _ast_extractor = ASTFeatureExtractor.from_pretrained(model_id)
-        _ast_model = ASTForAudioClassification.from_pretrained(model_id).to(DEVICE).eval()
-    return _ast_extractor, _ast_model
-
-
-class ModalPINNSurrogate(nn.Module):
-    """
-    Lightweight PyTorch Physics-Informed Neural Surrogate for 2D Kirchhoff-Love
-    plate standing waves with arbitrary virtual standoff pin constraints.
-    """
-
-    def __init__(self):
-        super().__init__()
-        self.register_buffer("pi", torch.tensor(math.pi, dtype=torch.float32))
-
-    @torch.inference_mode()
-    def forward(
-        self,
-        grid_x: torch.Tensor,
-        grid_y: torch.Tensor,
-        m: float,
-        n: float,
-        standoffs: Optional[List[dict]] = None,
-    ) -> torch.Tensor:
-        if int(m) == 0 or int(n) == 0:
-            w = torch.cos(m * self.pi * grid_x) * torch.cos(n * self.pi * grid_y)
-        elif int(m) == int(n):
-            w = torch.sin(m * self.pi * grid_x) * torch.sin(n * self.pi * grid_y) + 0.35 * torch.cos(
-                m * self.pi * grid_x
-            ) * torch.cos(n * self.pi * grid_y)
-        else:
-            w = torch.sin(n * self.pi * grid_x) * torch.sin(m * self.pi * grid_y) - torch.sin(
-                m * self.pi * grid_x
-            ) * torch.sin(n * self.pi * grid_y)
-
-        # Apply localized Gaussian clamping around each virtual standoff pin
-        if standoffs:
-            for pin in standoffs:
-                px = float(pin.get("nx", 0.5))
-                py = float(pin.get("ny", 0.5))
-                dist2 = (grid_x - px) ** 2 + (grid_y - py) ** 2
-                clamp = 1.0 - torch.exp(-dist2 / 0.018)
-                w = w * clamp
-        return w
-
-
-pinn_model = ModalPINNSurrogate().to(DEVICE).eval()
-
-
-class StandoffPin(BaseModel):
-    nx: float
-    ny: float
-
-
-class ModalRequest(BaseModel):
-    m: int = 2
-    n: int = 2
-    grid_size: int = 32
-    standoffs: List[StandoffPin] = []
-
-
 @app.get("/health")
 def health():
     return {
         "status": "online",
         "device": DEVICE,
         "models": {
-            "vision": "DocAligner (FastViT-SA24 ONNX) + DINOv2-Small + Intelligent Scene Critic",
-            "audio": "MIT/ast-finetuned-audioset-10-10-0.4593 (Audio Spectrogram Transformer)",
-            "physics": "PyTorch ModalPINNSurrogate",
+            "vision": "DocQuadNet-256 + OpenCV Visual Inspector + DINOv2-Small",
+            "material": "MaterialVisionNet-32k",
         },
     }
 
@@ -894,304 +822,53 @@ async def segment_plate(
     }
 
 
-@app.post("/api/audio/analyze-tap")
-async def analyze_tap(
-    samples: List[float],
-    sample_rate: int = 16000,
-    baseline_hz: float = 740.0,
+@app.post("/api/cv/inspect-surface")
+async def inspect_surface(
+    file: UploadFile = File(...),
+    corners_json: str = Form(""),
+    mm_per_px: float = Form(0.0),
+    is_warped: bool = Form(True),
+    tolerances_json: str = Form(""),
 ):
     """
-    Runs Hugging Face Audio Spectrogram Transformer (MIT/ast-finetuned-audioset)
-    on captured tap-test PCM samples + 16,384-point zero-padded Hann FFT with
-    log-parabolic sub-bin peak interpolation and -3 dB Q-factor estimation.
+    Runs OpenCV quantitative visual metrology & surface defect inspection:
+    dimensions, angles, straightness, LAB uniformity, specular glare, and 5-class defect detection.
     """
-    arr = np.asarray(samples, dtype=np.float32)
-    if arr.size < 256:
-        return {"error": "Need at least 256 audio samples."}
+    from visual_inspect import inspect_surface_opencv
 
-    # Reject silent or non-impulsive continuous signals (e.g., speech / steady fan hum)
-    arr_dc = arr - np.mean(arr)
-    rms = float(np.sqrt(np.mean(arr_dc ** 2)))
-    peak_amp = float(np.max(np.abs(arr_dc)))
-    if rms < 1e-4 or peak_amp < 5e-4:
-        return {
-            "error": "Silent audio buffer; no tap impulse detected.",
-            "peak_hz": 0.0,
-            "q_factor": 0.0,
-            "snr_db": 0.0,
-            "delta_hz": 0.0,
-            "anomaly_flagged": False,
-        }
+    raw = await file.read()
+    rgb = np.asarray(Image.open(io.BytesIO(raw)).convert("RGB"), dtype=np.uint8)
 
-    crest = peak_amp / max(rms, 1e-9)
-    half_len = len(arr_dc) // 2
-    rms_h1 = float(np.sqrt(np.mean(arr_dc[:half_len] ** 2)))
-    rms_h2 = float(np.sqrt(np.mean(arr_dc[half_len:] ** 2)))
-    decay_ratio = rms_h1 / max(rms_h2, 1e-9)
-    if crest < 2.6 and decay_ratio < 1.15:
-        return {
-            "error": "Non-impulsive continuous signal rejected.",
-            "peak_hz": 0.0,
-            "q_factor": 0.0,
-            "snr_db": 0.0,
-            "delta_hz": 0.0,
-            "anomaly_flagged": False,
-        }
-    clipped = bool(np.mean(np.abs(arr) >= 0.985) > 0.005)
+    corners_str = corners_json if isinstance(corners_json, str) else ""
+    tol_str = tolerances_json if isinstance(tolerances_json, str) else ""
+    mm_val = float(mm_per_px) if isinstance(mm_per_px, (int, float)) else 0.0
+    warped_flag = bool(is_warped) if isinstance(is_warped, bool) else True
 
-    # 16,384-point zero-padded Hann FFT + log-parabolic interpolation
-    window = np.hanning(len(arr_dc))
-    n_fft = max(16384, 1 << int(math.ceil(math.log2(len(arr_dc)))))
-    spectrum = np.abs(np.fft.rfft(arr_dc * window, n=n_fft))
-    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate)
-    valid_mask = (freqs >= 80) & (freqs <= 3500)
-    valid_indices = np.where(valid_mask)[0]
+    corners_px = None
+    if corners_str.strip():
+        try:
+            parsed = json.loads(corners_str)
+            if isinstance(parsed, list) and len(parsed) == 4:
+                corners_px = np.array([[float(p["x"]), float(p["y"])] for p in parsed], dtype=np.float32)
+        except Exception:
+            corners_px = None
 
-    if valid_indices.size > 0:
-        local_peak = int(np.argmax(spectrum[valid_indices]))
-        peak_bin = int(valid_indices[local_peak])
-        peak_mag = float(spectrum[peak_bin])
-        # Log-parabolic sub-bin refinement
-        if 1 <= peak_bin < len(spectrum) - 1:
-            y1 = math.log(max(1e-12, float(spectrum[peak_bin - 1])))
-            y2 = math.log(max(1e-12, peak_mag))
-            y3 = math.log(max(1e-12, float(spectrum[peak_bin + 1])))
-            denom = y1 - 2.0 * y2 + y3
-            delta = 0.5 * (y1 - y3) / denom if abs(denom) > 1e-12 else 0.0
-            delta = max(-0.5, min(0.5, delta))
-        else:
-            delta = 0.0
-        bin_hz = sample_rate / float(n_fft)
-        peak_hz = round((peak_bin + delta) * bin_hz, 2)
+    tolerances = None
+    if tol_str.strip():
+        try:
+            parsed_tol = json.loads(tol_str)
+            if isinstance(parsed_tol, dict):
+                tolerances = {str(k): float(v) for k, v in parsed_tol.items() if v is not None}
+        except Exception:
+            tolerances = None
 
-        # -3 dB half-power bandwidth => Quality Factor Q
-        half_power = peak_mag / math.sqrt(2.0)
-        left_bin = peak_bin
-        while left_bin > valid_indices[0] and spectrum[left_bin] > half_power:
-            left_bin -= 1
-        right_bin = peak_bin
-        while right_bin < valid_indices[-1] and spectrum[right_bin] > half_power:
-            right_bin += 1
-        bw_hz = max(bin_hz, (right_bin - left_bin) * bin_hz)
-        q_factor = round(min(250.0, max(5.0, peak_hz / bw_hz)), 1)
-        noise_med = float(np.median(spectrum[valid_indices])) + 1e-12
-        snr_db = round(20.0 * math.log10(max(1.0, peak_mag / noise_med)), 1)
-    else:
-        peak_hz = baseline_hz
-        q_factor = 15.0
-        snr_db = 0.0
-
-    extractor, model = get_ast()
-    inputs = extractor(arr, sampling_rate=16000, return_tensors="pt").to(DEVICE)
-    with torch.inference_mode():
-        logits = model(**inputs).logits
-        probs = torch.softmax(logits, dim=-1)
-        top_prob, top_id = torch.max(probs, dim=-1)
-
-    delta_hz = round(peak_hz - baseline_hz, 2)
-    return {
-        "model": "MIT/ast-finetuned-audioset-10-10-0.4593 (16k-Parabolic)",
-        "peak_hz": peak_hz,
-        "q_factor": q_factor,
-        "snr_db": snr_db,
-        "delta_hz": delta_hz,
-        "anomaly_flagged": abs(delta_hz) > 15.0,
-        "clipped": clipped,
-        "ast_top_class": model.config.id2label[int(top_id.item())],
-        "ast_confidence": round(float(top_prob.item()), 3),
-    }
-
-
-@app.post("/api/physics/pinn-modal")
-def pinn_modal(req: ModalRequest):
-    """
-    Computes 2D standing wave amplitude grid with virtual standoff constraints
-    using the PyTorch ModalPINNSurrogate.
-    """
-    lin = torch.linspace(0.0, 1.0, req.grid_size, device=DEVICE)
-    gy, gx = torch.meshgrid(lin, lin, indexing="ij")
-    w = pinn_model(gx, gy, req.m, req.n, [s.model_dump() for s in req.standoffs])
-    abs_w = torch.abs(w)
-    mean_disp = float(abs_w.mean().item())
-    max_disp = float(abs_w.max().item())
-    return {
-        "model": "PyTorch ModalPINNSurrogate",
-        "mean_displacement": round(mean_disp, 4),
-        "max_displacement": round(max_disp, 4),
-        "grid": abs_w.cpu().tolist(),
-    }
-
-
-class EigensolveRequest(BaseModel):
-    a_mm: float = 68.6
-    b_mm: float = 53.4
-    thickness_mm: float = 1.6
-    youngs_modulus_gpa: float = 24.0
-    density_kg_m3: float = 1850.0
-    poisson_ratio: float = 0.12
-    added_mass_ratio: float = 0.0
-    n_basis: int = 8
-    num_modes: int = 6
-
-
-def solve_plate_modes_rayleigh_ritz(
-    a_m: float,
-    b_m: float,
-    h_m: float,
-    e_pa: float,
-    rho: float,
-    nu: float,
-    added_mass_ratio: float = 0.0,
-    n_basis: int = 8,
-    num_modes: int = 6,
-) -> dict:
-    """
-    Exact 2D Kirchhoff-Love Free-Free (FFFF) Rayleigh-Ritz eigensolver using
-    orthonormal Legendre polynomial basis + Gauss-Legendre quadrature.
-    Satisfies natural free-edge moment/shear conditions without heuristic scaling.
-    """
-    from numpy.polynomial import legendre as leg
-    from scipy.linalg import eigh
-
-    n_b = max(5, min(10, int(n_basis)))
-    xi, wq = leg.leggauss(max(16, 2 * n_b + 2))
-
-    # Build orthonormal Legendre basis and 1st/2nd derivatives at quadrature nodes
-    phi0 = np.zeros((len(xi), n_b), dtype=np.float64)
-    phi1 = np.zeros((len(xi), n_b), dtype=np.float64)
-    phi2 = np.zeros((len(xi), n_b), dtype=np.float64)
-    for i in range(n_b):
-        c = np.zeros(i + 1)
-        c[i] = math.sqrt((2 * i + 1) / 2.0)
-        phi0[:, i] = leg.legval(xi, c)
-        c1 = leg.legder(c, m=1)
-        c2 = leg.legder(c, m=2)
-        phi1[:, i] = leg.legval(xi, c1)
-        phi2[:, i] = leg.legval(xi, c2)
-
-    I0 = np.eye(n_b, dtype=np.float64)
-    S2 = (phi2.T * wq) @ phi2
-    C20 = (phi2.T * wq) @ phi0
-    S1 = (phi1.T * wq) @ phi1
-
-    ax = 2.0 / max(1e-5, a_m)
-    by = 2.0 / max(1e-5, b_m)
-    K_dimless = (
-        (ax ** 4) * np.kron(S2, I0)
-        + (by ** 4) * np.kron(I0, S2)
-        + nu * (ax ** 2) * (by ** 2) * (np.kron(C20, C20.T) + np.kron(C20.T, C20))
-        + 2.0 * (1.0 - nu) * (ax ** 2) * (by ** 2) * np.kron(S1, S1)
+    return inspect_surface_opencv(
+        rgb,
+        corners_px=corners_px,
+        mm_per_px=mm_val if mm_val > 0 else None,
+        is_already_warped=bool(warped_flag and corners_px is None),
+        tolerances=tolerances,
     )
-
-    D = (e_pa * (h_m ** 3)) / (12.0 * (1.0 - nu * nu))
-    rho_eff = rho * (1.0 + max(0.0, added_mass_ratio))
-    # Mass matrix is (rho_eff * h_m * ab/4) * I, stiffness is (D * ab/4) * K_dimless
-    omega_sq = eigh((D / (rho_eff * h_m)) * K_dimless, eigvals_only=True)
-    # Skip 3 rigid-body zero modes (heave, roll, pitch)
-    elastic_sq = [float(v) for v in omega_sq if v > 1e-3][:num_modes]
-    freqs = [round(math.sqrt(v) / (2.0 * math.pi), 2) for v in elastic_sq]
-    lambdas = [
-        round(math.sqrt(v) * (a_m ** 2) * math.sqrt((rho_eff * h_m) / D), 3)
-        for v in elastic_sq
-    ]
-    return {
-        "solver": "Rayleigh-Ritz Orthonormal Legendre FFFF",
-        "flexural_rigidity_nm": round(D, 4),
-        "freqs_hz": freqs,
-        "leissa_lambda2": lambdas,
-    }
-
-
-@app.post("/api/physics/solve-modes")
-def solve_modes(req: EigensolveRequest):
-    """Exact Kirchhoff-Love Free-Free (FFFF) Rayleigh-Ritz modal eigensolver."""
-    return solve_plate_modes_rayleigh_ritz(
-        a_m=req.a_mm * 1e-3,
-        b_m=req.b_mm * 1e-3,
-        h_m=req.thickness_mm * 1e-3,
-        e_pa=req.youngs_modulus_gpa * 1e9,
-        rho=req.density_kg_m3,
-        nu=req.poisson_ratio,
-        added_mass_ratio=req.added_mass_ratio,
-        n_basis=req.n_basis,
-        num_modes=req.num_modes,
-    )
-
-
-_harsh_ndt_bundle = None
-
-
-def get_harsh_ndt():
-    global _harsh_ndt_bundle
-    if _harsh_ndt_bundle is None:
-        import os
-        from train_harsh_models import HarshNDTFusionNet
-
-        ckpt_path = os.path.join(os.path.dirname(__file__), "models", "harsh_ndt_net.pt")
-        if not os.path.exists(ckpt_path):
-            return None
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        net = HarshNDTFusionNet(in_features=10, num_classes=4)
-        net.load_state_dict(ckpt["state_dict"])
-        net.eval()
-        _harsh_ndt_bundle = (
-            net,
-            np.array(ckpt["mean"], dtype=np.float32),
-            np.array(ckpt["std"], dtype=np.float32),
-            ckpt["classes"],
-            float(ckpt.get("harsh_snr_acc", 0.99)),
-        )
-    return _harsh_ndt_bundle
-
-
-class HarshDiagnoseRequest(BaseModel):
-    freq_ratio: float = 1.0
-    q_ratio: float = 1.0
-    snr_db: float = 20.0
-    ambient_db: float = -55.0
-    edge_asym: float = 0.02
-    temp_c: float = 25.0
-    mass_ratio: float = 0.0
-    thickness_mm: float = 1.6
-    damping_shift: float = 0.0
-
-
-@app.post("/api/ai/harsh-diagnose")
-def harsh_diagnose(req: HarshDiagnoseRequest):
-    """Multimodal Harsh-Environment NDT Classifier (trained on 32,000 samples)."""
-    bundle = get_harsh_ndt()
-    if bundle is None:
-        return {"error": "HarshNDTFusionNet weights not found"}
-    net, mean, std, classes, harsh_acc = bundle
-    stiffness_delta = (req.freq_ratio ** 2) - 1.0
-    x = np.array(
-        [
-            req.freq_ratio,
-            req.q_ratio,
-            req.snr_db / 35.0,
-            (req.ambient_db + 80.0) / 60.0,
-            req.edge_asym,
-            (req.temp_c - 25.0) / 60.0,
-            req.mass_ratio,
-            req.thickness_mm / 5.0,
-            stiffness_delta,
-            req.damping_shift,
-        ],
-        dtype=np.float32,
-    )
-    xn = (x - mean) / np.maximum(std, 1e-5)
-    with torch.inference_mode():
-        logits, sev = net(torch.from_numpy(xn).unsqueeze(0))
-        probs = torch.softmax(logits, dim=-1).squeeze(0).numpy()
-        idx = int(np.argmax(probs))
-    return {
-        "model": "HarshNDTFusionNet-32k",
-        "label": classes[idx],
-        "confidence": round(float(probs[idx]) * 100.0, 1),
-        "severity": round(float(sev.item()), 3),
-        "harsh_snr_acc": round(harsh_acc * 100.0, 1),
-        "probabilities": {c: round(float(p), 4) for c, p in zip(classes, probs)},
-    }
 
 
 _material_vision_bundle = None

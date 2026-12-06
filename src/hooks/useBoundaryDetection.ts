@@ -34,7 +34,8 @@ export interface BoundaryDetectionState {
   edgeConfidence: number;
   sharpnessScore: number;
   aspectRatio: number;
-  areaMm2: number;
+  areaPx2: number;
+  areaMm2: number | null;
   uploadedImageUrl: string | null;
   isMirrored: boolean;
   setMirrored: (mirrored: boolean) => void;
@@ -68,9 +69,9 @@ const DEFAULT_CORNERS: Point2D[] = [
   { x: 55, y: 315, label: "P4" },
 ];
 
-/** Compute polygon area via Shoelace formula and bounding aspect ratio. */
-function computeQuadMetrics(pts: Point2D[]): { aspectRatio: number; areaMm2: number } {
-  if (pts.length < 4) return { aspectRatio: 1.0, areaMm2: 0 };
+/** Compute polygon area in pixels via Shoelace formula and bounding aspect ratio (never assumes scale). */
+function computeQuadMetrics(pts: Point2D[]): { aspectRatio: number; areaPx2: number; areaMm2: number | null } {
+  if (pts.length < 4) return { aspectRatio: 1.0, areaPx2: 0, areaMm2: null };
   let areaPx = 0;
   for (let i = 0; i < pts.length; i++) {
     const j = (i + 1) % pts.length;
@@ -86,9 +87,7 @@ function computeQuadMetrics(pts: Point2D[]): { aspectRatio: number; areaMm2: num
   const avgW = (topW + botW) * 0.5;
   const avgH = (leftH + rightH) * 0.5;
   const aspectRatio = avgH > 1 ? parseFloat((avgW / avgH).toFixed(2)) : 1.0;
-  // Calibrated scale factor (~0.18 mm²/px² at standard working distance)
-  const areaMm2 = Math.round(areaPx * 0.18);
-  return { aspectRatio, areaMm2 };
+  return { aspectRatio, areaPx2: Math.round(areaPx), areaMm2: null };
 }
 
 /**
@@ -1559,6 +1558,7 @@ export function useBoundaryDetection(): BoundaryDetectionState {
     edgeConfidence,
     sharpnessScore: 85,
     aspectRatio: metrics.aspectRatio,
+    areaPx2: metrics.areaPx2,
     areaMm2: metrics.areaMm2,
     uploadedImageUrl,
     isMirrored,

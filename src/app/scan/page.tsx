@@ -28,7 +28,14 @@ import { preloadVisionModels, onHfProgress } from "@/utils/browserHf";
 import { TestGuide } from "@/components/guide/TestGuide";
 import { speak } from "@/utils/voice";
 import { getUiCopy } from "@/utils/i18n";
-import { computeHomography, applyHomography } from "@/utils/physics";
+import {
+  computeHomography,
+  applyHomography,
+  computeScaleCalibration,
+  computeQuadGeometry,
+  REFERENCE_PRESETS,
+  ReferencePresetId,
+} from "@/utils/visualInspection";
 
 export default function WorkpieceScanPage() {
   const router = useRouter();
@@ -46,7 +53,7 @@ export default function WorkpieceScanPage() {
     edgeConfidence,
     sharpnessScore,
     aspectRatio,
-    areaMm2,
+    areaPx2,
     uploadedImageUrl,
     isMirrored,
     setMirrored,
@@ -77,6 +84,7 @@ export default function WorkpieceScanPage() {
   const [aiConfirmed, setAiConfirmed] = useState<boolean>(false);
   const [calLengthMm, setCalLengthMm] = useState<string>("");
   const [calWidthMm, setCalWidthMm] = useState<string>("");
+  const [refPresetId, setRefPresetId] = useState<ReferencePresetId>("uncalibrated");
   const [onnxProgress, setOnnxProgress] = useState<{ pct: number | null; label?: string }>({ pct: null });
   const [showCalibration, setShowCalibration] = useState<boolean>(false);
   const [reviewThumbUrl, setReviewThumbUrl] = useState<string | null>(null);
@@ -156,6 +164,53 @@ export default function WorkpieceScanPage() {
       }
 
       const srcImg = vCtx.getImageData(0, 0, vW, vH);
+
+      // Save high-resolution natural warped ROI (640px wide) for OpenCV defect & CIE-LAB inspection
+      try {
+        const hiW = 640;
+        const hiH = Math.max(240, Math.min(760, Math.round(hiW / Math.max(0.45, aspectRatio))));
+        const hiCanvas = document.createElement("canvas");
+        hiCanvas.width = hiW;
+        hiCanvas.height = hiH;
+        const hiCtx = hiCanvas.getContext("2d");
+        if (hiCtx) {
+          const hiImg = hiCtx.createImageData(hiW, hiH);
+          const hd = hiImg.data;
+          const Hhi = computeHomography(activePoly);
+          const sdHi = srcImg.data;
+          for (let y = 0; y < hiH; y++) {
+            const v = (y + 0.5) / hiH;
+            for (let x = 0; x < hiW; x++) {
+              const u = (x + 0.5) / hiW;
+              const pt = applyHomography(Hhi, u, v);
+              const fx = Math.max(0, Math.min(vW - 1.001, pt.x));
+              const fy = Math.max(0, Math.min(vH - 1.001, pt.y));
+              const x0 = Math.floor(fx);
+              const y0 = Math.floor(fy);
+              const dx = fx - x0;
+              const dy = fy - y0;
+              const w00 = (1 - dx) * (1 - dy);
+              const w10 = dx * (1 - dy);
+              const w01 = (1 - dx) * dy;
+              const w11 = dx * dy;
+              const i00 = (y0 * vW + x0) * 4;
+              const i10 = i00 + 4;
+              const i01 = i00 + vW * 4;
+              const i11 = i01 + 4;
+              const di = (y * hiW + x) * 4;
+              hd[di] = sdHi[i00] * w00 + sdHi[i10] * w10 + sdHi[i01] * w01 + sdHi[i11] * w11;
+              hd[di + 1] = sdHi[i00 + 1] * w00 + sdHi[i10 + 1] * w10 + sdHi[i01 + 1] * w01 + sdHi[i11 + 1] * w11;
+              hd[di + 2] = sdHi[i00 + 2] * w00 + sdHi[i10 + 2] * w10 + sdHi[i01 + 2] * w01 + sdHi[i11 + 2] * w11;
+              hd[di + 3] = 255;
+            }
+          }
+          hiCtx.putImageData(hiImg, 0, 0);
+          localStorage.setItem("harmonix_scan_warped", hiCanvas.toDataURL("image/jpeg", 0.92));
+        }
+      } catch {
+        // storage quota fallback uses harmonix_scan_thumb below
+      }
+
       const outW = 240;
       const outH = Math.max(120, Math.min(280, Math.round(outW / Math.max(0.5, aspectRatio))));
       const outCanvas = document.createElement("canvas");
@@ -754,20 +809,27 @@ export default function WorkpieceScanPage() {
   const handleConfirmAndProceed = (nextPath = "/material") => {
     const parsedL = Number(calLengthMm);
     const parsedW = Number(calWidthMm);
-    const hasCal = Number.isFinite(parsedL) && parsedL >= 10 && Number.isFinite(parsedW) && parsedW >= 10;
-    const finalAreaMm2 = hasCal ? Math.round(parsedL * parsedW) : areaMm2;
-    const finalAspect = hasCal
-      ? Number((Math.max(parsedL, parsedW) / Math.min(parsedL, parsedW)).toFixed(3))
-      : aspectRatio;
+    const hasCustomDim = Number.isFinite(parsedL) && parsedL >= 5;
+    const effectivePreset: ReferencePresetId =
+      hasCustomDim && refPresetId === "uncalibrated" ? "custom-width" : refPresetId;
+    const calib = computeScaleCalibration(
+      polygonCoords,
+      effectivePreset,
+      hasCustomDim ? parsedL : Number.isFinite(parsedW) && parsedW >= 5 ? parsedW : null
+    );
+    const geom = computeQuadGeometry(polygonCoords, calib.mmPerPx);
 
     lockBoundary();
     if (typeof window !== "undefined") {
       localStorage.setItem("harmonix_boundary", JSON.stringify(polygonCoords));
-      localStorage.setItem("harmonix_plate_area", String(finalAreaMm2));
-      localStorage.setItem("harmonix_aspect_ratio", String(finalAspect));
+      localStorage.setItem("harmonix_calibration", JSON.stringify(calib));
+      localStorage.setItem(
+        "harmonix_plate_area",
+        String(geom.area_mm2 !== null ? Math.round(geom.area_mm2) : areaPx2)
+      );
+      localStorage.setItem("harmonix_aspect_ratio", String(geom.aspect_ratio));
       const cRect = containerRef.current?.getBoundingClientRect();
       if (cRect && cRect.width > 0 && cRect.height > 0) {
-        // Normalised outline + frame aspect so the AR view can overlay it exactly where it was scanned
         localStorage.setItem("harmonix_scan_aspect", String(cRect.width / cRect.height));
         localStorage.setItem(
           "harmonix_boundary_norm",
@@ -1058,7 +1120,13 @@ export default function WorkpieceScanPage() {
           <div className="absolute bottom-2.5 inset-x-2.5 z-20 pointer-events-none flex items-center justify-between gap-2">
             <div className="bg-white/90 dark:bg-[#0D191C]/90 backdrop-blur-md px-2.5 py-1 rounded-full border border-slate-200 dark:border-[#294044] text-[10px] font-mono text-slate-600 dark:text-[#8C999A] shadow-xs">
               RATIO <span className="text-slate-900 dark:text-[#F5FDFF] font-bold">{aspectRatio}:1</span> ·{" "}
-              <span className="text-sky-700 dark:text-[#DDF0C2] font-bold">{areaMm2} mm²</span>
+              <span className="text-sky-700 dark:text-[#DDF0C2] font-bold">
+                {refPresetId !== "uncalibrated" || Number(calLengthMm) >= 5
+                  ? refPresetId === "id1-card"
+                    ? "85.6×54 mm"
+                    : `${areaPx2} px² (Cal)`
+                  : `${areaPx2} px² (Uncal)`}
+              </span>
             </div>
             <div
               className={`px-3 py-1 rounded-full text-[11px] font-bold backdrop-blur-md shadow-sm border truncate max-w-[55%] ${
@@ -1241,7 +1309,7 @@ export default function WorkpieceScanPage() {
                       Board Scan Locked
                     </div>
                     <div className="text-[10px] font-mono text-slate-500 dark:text-[#8C999A] truncate">
-                      {aspectRatio}:1 · {areaMm2} mm² · {edgeConfidence}% conf
+                      {aspectRatio}:1 · {areaPx2} px² · {edgeConfidence}% conf
                     </div>
                   </div>
                 </div>
@@ -1288,16 +1356,16 @@ export default function WorkpieceScanPage() {
                   onClick={() => handleConfirmAndProceed("/material")}
                   className="col-span-1 text-xs"
                 >
-                  <span>Material</span>
+                  <span>Profile</span>
                 </HudButton>
                 <HudButton
                   variant="primary"
                   size="lg"
                   fullWidth
-                  onClick={() => handleConfirmAndProceed("/viewport")}
+                  onClick={() => handleConfirmAndProceed("/measure")}
                   className="col-span-2 flex items-center justify-center gap-2"
                 >
-                  <span>Inspect Live (AR)</span>
+                  <span>Measure &amp; Inspect</span>
                   <ArrowRight className="w-4 h-4" />
                 </HudButton>
               </div>
@@ -1338,28 +1406,28 @@ export default function WorkpieceScanPage() {
         {/* Physical Scale Calibration (mm) */}
         <ChamferedCard className="p-3.5 space-y-2">
           <div className="text-xs font-mono text-slate-600 dark:text-[#8C999A] uppercase tracking-wider flex items-center justify-between font-semibold">
-            <span>PHYSICAL SCALE CALIBRATION (MM)</span>
+            <span>REFERENCE SCALE CALIBRATION (MM)</span>
             <span className="text-sky-600 dark:text-[#0EB29A]">
-              {Number(calLengthMm) >= 10 && Number(calWidthMm) >= 10
-                ? `${Math.round(Number(calLengthMm) * Number(calWidthMm))} mm²`
-                : `CV Est. ${areaMm2} mm²`}
+              {refPresetId === "uncalibrated" && Number(calLengthMm) < 5
+                ? `${areaPx2} px² (Uncal)`
+                : REFERENCE_PRESETS.find((r) => r.id === refPresetId)?.shortLabel ?? `${calLengthMm} mm`}
             </span>
           </div>
           <div className="flex flex-wrap gap-1.5">
-            {[
-              { label: "CV Auto", l: "", w: "" },
-              { label: "Uno 68.6×53.4", l: "68.6", w: "53.4" },
-              { label: "RPi 85×56", l: "85", w: "56" },
-              { label: "Eurocard 160×100", l: "160", w: "100" },
-            ].map((p) => {
-              const active = calLengthMm === p.l && calWidthMm === p.w;
+            {REFERENCE_PRESETS.filter((p) => p.id !== "custom-height").map((p) => {
+              const active = refPresetId === p.id;
               return (
                 <button
-                  key={p.label}
+                  key={p.id}
                   type="button"
                   onClick={() => {
-                    setCalLengthMm(p.l);
-                    setCalWidthMm(p.w);
+                    setRefPresetId(p.id);
+                    if (p.widthMm) setCalLengthMm(String(p.widthMm));
+                    else if (p.id === "uncalibrated") {
+                      setCalLengthMm("");
+                      setCalWidthMm("");
+                    }
+                    if (p.heightMm) setCalWidthMm(String(p.heightMm));
                   }}
                   className={`px-2 py-1 rounded-lg text-[10px] font-mono font-bold border transition-colors ${
                     active
@@ -1367,7 +1435,7 @@ export default function WorkpieceScanPage() {
                       : "bg-slate-50 dark:bg-[#101F23] text-slate-600 dark:text-[#8C999A] border-slate-200 dark:border-[#294044]"
                   }`}
                 >
-                  {p.label}
+                  {p.shortLabel}
                 </button>
               );
             })}

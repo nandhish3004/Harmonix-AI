@@ -7,12 +7,9 @@ import {
   Sliders,
   ScanLine,
   Layers,
+  Ruler,
+  Sparkles,
   Eye,
-  Activity,
-  Grid3X3,
-  ShieldCheck,
-  Flame,
-  Stethoscope,
   FileText,
   ChevronLeft,
   Bot,
@@ -25,13 +22,10 @@ import { getUiCopy } from "@/utils/i18n";
 export const PIPELINE_STEPS = [
   { href: "/setup", label: "Ready", icon: Sliders },
   { href: "/scan", label: "Scan", icon: ScanLine },
-  { href: "/material", label: "Material", icon: Layers },
+  { href: "/material", label: "Profile", icon: Layers },
+  { href: "/measure", label: "Measure", icon: Ruler },
+  { href: "/inspect", label: "Inspect", icon: Sparkles },
   { href: "/viewport", label: "Live AR", icon: Eye },
-  { href: "/tuner", label: "Vibration", icon: Activity },
-  { href: "/modes", label: "Shapes", icon: Grid3X3 },
-  { href: "/safety", label: "Safety", icon: ShieldCheck },
-  { href: "/stress", label: "Stress", icon: Flame },
-  { href: "/defects", label: "Health", icon: Stethoscope },
   { href: "/export", label: "Report", icon: FileText },
 ];
 
@@ -53,7 +47,7 @@ export const HudNav: React.FC = () => {
   const phaseLabel =
     idx <= 2
       ? copy.common.phases.capture
-      : idx <= 8
+      : idx <= 5
       ? copy.common.phases.analyze
       : copy.common.phases.finish;
 
@@ -75,7 +69,7 @@ export const HudNav: React.FC = () => {
               <div className="grid grid-cols-3 gap-2">
                 {[
                   { href: "/scan", label: "1. Scan", icon: ScanLine },
-                  { href: "/viewport", label: "2. Inspect", icon: Eye },
+                  { href: "/inspect", label: "2. Inspect", icon: Sparkles },
                   { href: "/export", label: "3. Report", icon: FileText },
                 ].map((step) => {
                   const Icon = step.icon;
@@ -105,7 +99,7 @@ export const HudNav: React.FC = () => {
                 Detailed Modules
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                {PIPELINE_STEPS.filter((s) => !["/scan", "/viewport", "/export"].includes(s.href)).map((step) => {
+                {PIPELINE_STEPS.filter((s) => !["/scan", "/inspect", "/export"].includes(s.href)).map((step) => {
                   const Icon = step.icon;
                   const active = step.href === pathname;
                   const title = copy.steps[step.href]?.title ?? step.label;

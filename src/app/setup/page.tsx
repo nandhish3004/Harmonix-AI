@@ -166,7 +166,7 @@ export default function SetupCalibrationPage() {
 
           <div className="flex items-center gap-2 text-xs font-mono text-emerald-700 dark:text-[#4ADE80] pt-1">
             <ShieldCheck className="w-4 h-4 shrink-0" />
-            <span>Edge Detection · Material AI · Health Check Ready</span>
+            <span>OpenCV Edge Lock · Metrology · Surface Defect Scan Ready</span>
           </div>
         </ChamferedCard>
 

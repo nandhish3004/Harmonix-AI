@@ -9,7 +9,7 @@ export async function GET() {
     hfConfigured,
     models: {
       vision: process.env.HF_VISION_MODEL || "google/owlvit-base-patch32",
-      audio: process.env.HF_AUDIO_MODEL || "MIT/ast-finetuned-audioset-10-10-0.4593",
+      inspector: "OpenCV Visual Metrology & CIE-LAB Defect Engine",
     },
   });
 }

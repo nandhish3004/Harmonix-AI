@@ -3,17 +3,14 @@
 import React from "react";
 import { useRouter } from "next/navigation";
 import {
-  Activity,
   ArrowLeft,
   Eye,
   FileText,
-  Flame,
-  Grid3X3,
   Layers,
+  Ruler,
   ScanLine,
-  ShieldCheck,
   Sliders,
-  Stethoscope,
+  Sparkles,
 } from "lucide-react";
 import { ThemeToggle } from "@/components/ui/ThemeToggle";
 import { VoiceToggle } from "@/components/ui/VoiceToggle";
@@ -36,15 +33,11 @@ interface HudHeaderProps {
 /** Plain-English titles + crisp Lucide icons for every screen (no emojis). */
 const FRIENDLY: Record<number, { Icon: React.ElementType; title: string; tip: string }> = {
   1: { Icon: Sliders, title: "Sensor Ready", tip: "Camera & AI check" },
-  2: { Icon: ScanLine, title: "Board Scan", tip: "Auto-lock edges" },
-  3: { Icon: Layers, title: "Material Check", tip: "AI material match" },
-  4: { Icon: Eye, title: "Live AR View", tip: "Surface overlay" },
-  5: { Icon: Activity, title: "Vibration Check", tip: "Support & load" },
-  6: { Icon: Grid3X3, title: "Wave Shapes", tip: "Auto-selected" },
-  7: { Icon: ShieldCheck, title: "Part Safety", tip: "Safe placement" },
-  8: { Icon: Flame, title: "Stress Map", tip: "Peak load" },
-  9: { Icon: Stethoscope, title: "Health Check", tip: "AI damage scan" },
-  10: { Icon: FileText, title: "Final Report", tip: "Save & share" },
+  2: { Icon: ScanLine, title: "Workpiece Scan", tip: "Auto-lock corners & scale" },
+  3: { Icon: Layers, title: "Surface Profile", tip: "AI material & finish match" },
+  4: { Icon: Ruler, title: "Dimensional Metrology", tip: "Scale, angles & tolerances" },
+  5: { Icon: Sparkles, title: "Defect Inspection", tip: "OpenCV CIE-LAB & morphology scan" },
+  6: { Icon: FileText, title: "Visual Report", tip: "Export measured QC results" },
 };
 
 function parseStep(step?: string): number | null {
@@ -52,7 +45,7 @@ function parseStep(step?: string): number | null {
   const m = step.match(/(\d{1,2})/);
   if (!m) return null;
   const n = parseInt(m[1], 10);
-  return n >= 1 && n <= 10 ? n : null;
+  return n >= 1 && n <= 6 ? n : null;
 }
 
 export const HudHeader: React.FC<HudHeaderProps> = ({
@@ -76,8 +69,8 @@ export const HudHeader: React.FC<HudHeaderProps> = ({
     else router.back();
   };
 
-  const shownTitle = localized?.title ?? (friendly ? friendly.title : title);
-  const shownTip = localized?.tip ?? (friendly ? friendly.tip : subtitle);
+  const shownTitle = title || localized?.title || (friendly ? friendly.title : title);
+  const shownTip = subtitle ?? localized?.tip ?? friendly?.tip;
 
   return (
     <>
@@ -108,7 +101,7 @@ export const HudHeader: React.FC<HudHeaderProps> = ({
           <div className="min-w-0 flex-1">
             {stepNum && (
               <span className="block text-[10px] tracking-wide text-sky-600 dark:text-[#0EB29A] font-semibold leading-tight">
-                Step {stepNum} of 10
+                Step {stepNum} of 6
               </span>
             )}
             <h1 className="text-base sm:text-lg font-extrabold leading-tight text-slate-900 dark:text-[#F5FDFF] flex items-center gap-1.5 min-w-0">
@@ -146,10 +139,10 @@ export const HudHeader: React.FC<HudHeaderProps> = ({
       {stepNum && (
         <div className="mt-2.5">
           <ProgressBar
-            label={`Inspection progress: step ${stepNum} of 10`}
+            label={`Inspection progress: step ${stepNum} of 6`}
             isLabelHidden
             value={stepNum}
-            max={10}
+            max={6}
             variant="accent"
           />
         </div>

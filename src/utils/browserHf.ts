@@ -2,7 +2,7 @@
 
 /**
  * In-Browser Hugging Face ONNX Runtime (@huggingface/transformers)
- * Runs quantized commercial MobileViT vision & AST audio models in an off-main-thread
+ * Runs quantized MobileViT + YOLOS vision models in an off-main-thread
  * WASM worker (proxy=true), fused with a <3ms Canvas spectral/specular surface analyzer.
  */
 
@@ -316,8 +316,6 @@ function emitProgress(pct: number | null, label?: string) {
 let objDetectPipePromise: Promise<any> | null = null;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let visionPipePromise: Promise<any> | null = null;
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-let audioPipePromise: Promise<any> | null = null;
 let objDetectPipeReady = false;
 let visionPipeReady = false;
 
@@ -333,7 +331,7 @@ async function loadTransformersEnv() {
   return { mod, preferredDevice };
 }
 
-async function createOnnxPipeline<T extends "object-detection" | "image-classification" | "audio-classification">(
+async function createOnnxPipeline<T extends "object-detection" | "image-classification">(
   task: T,
   modelId: string,
   progressLabel: string,
@@ -410,22 +408,6 @@ async function getVisionPipeline() {
       });
   }
   return visionPipePromise;
-}
-
-async function getAudioPipeline() {
-  if (!audioPipePromise) {
-    audioPipePromise = createOnnxPipeline(
-      "audio-classification",
-      "Xenova/ast-finetuned-audioset-10-10-0.4593",
-      "Loading AST audio model",
-      "AST audio model ready"
-    ).catch((err) => {
-      audioPipePromise = null;
-      emitProgress(null);
-      throw err;
-    });
-  }
-  return audioPipePromise;
 }
 
 export function preloadVisionModels(): void {
@@ -605,36 +587,5 @@ export async function classifyBoardInBrowser(
     return null;
   } finally {
     if (objectUrl) URL.revokeObjectURL(objectUrl);
-  }
-}
-
-export interface BrowserAudioClassification {
-  model: string;
-  labels: { label: string; score: number }[];
-}
-
-export async function classifyAudioInBrowser(
-  samples16k: Float32Array,
-  timeoutMs = 2500
-): Promise<BrowserAudioClassification | null> {
-  if (typeof window === "undefined" || samples16k.length < 512 || !audioPipePromise) return null;
-  try {
-    return await withTimeout(
-      (async () => {
-        const pipe = await getAudioPipeline();
-        const results = (await pipe(samples16k, { top_k: 4 })) as {
-          label: string;
-          score: number;
-        }[];
-        if (!Array.isArray(results) || results.length === 0) return null;
-        return {
-          model: "Xenova/ast-finetuned-audioset (ONNX)",
-          labels: results.slice(0, 4),
-        };
-      })(),
-      timeoutMs
-    );
-  } catch {
-    return null;
   }
 }

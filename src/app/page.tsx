@@ -50,7 +50,7 @@ export default function IntroSplashPage() {
             </span>
           </div>
           <p className="text-[10px] font-mono font-semibold tracking-[0.24em] text-slate-500 uppercase">
-            Photometric &amp; Structural NDT Twin
+            Visual Metrology &amp; Surface Inspection
           </p>
         </div>
       </div>
