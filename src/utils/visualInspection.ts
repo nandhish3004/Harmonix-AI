@@ -874,3 +874,190 @@ export function getStoredInspectionResult(): VisualInspectionResult | null {
   }
   return null;
 }
+
+// ---------- Contactless Eulerian Video Magnification (Zero-Tap Vibrometry) ----------
+
+export interface EulerianVibrometryResult {
+  validWorkpiece: boolean;
+  steadyFraming: boolean;
+  spatialContrast: number;
+  globalShake: number;
+  evmActivity: number;
+  dominantOscHz: number;
+  reason: string;
+}
+
+/**
+ * Contactless Eulerian temporal intensity analysis over N downsampled grayscale frames
+ * inside the locked quad. Normalizes per-frame exposure drift, rejects covered lenses /
+ * featureless blank walls (`spatialContrast < 6`) and extreme camera shake (`globalShake > 16`),
+ * and extracts the dominant temporal sub-pixel micro-oscillation frequency (Hz).
+ */
+export function analyzeEulerianFrameSequence(
+  frames: Uint8Array[],
+  width: number,
+  height: number,
+  fps: number = 25
+): EulerianVibrometryResult {
+  const nFrames = frames.length;
+  const nPx = width * height;
+  if (nFrames < 6 || nPx < 64) {
+    return {
+      validWorkpiece: false,
+      steadyFraming: false,
+      spatialContrast: 0,
+      globalShake: 0,
+      evmActivity: 0,
+      dominantOscHz: 0,
+      reason: "Insufficient camera frames captured inside quad.",
+    };
+  }
+
+  // 1. Per-frame global mean (removes flicker / auto-exposure drift)
+  const frameMeans = new Float64Array(nFrames);
+  for (let t = 0; t < nFrames; t++) {
+    let s = 0;
+    const f = frames[t];
+    for (let i = 0; i < nPx; i++) s += f[i];
+    frameMeans[t] = s / nPx;
+  }
+  let targetMean = 0;
+  for (let t = 0; t < nFrames; t++) targetMean += frameMeans[t];
+  targetMean /= nFrames;
+
+  // 2. Spatial contrast on middle frame
+  const mid = frames[Math.floor(nFrames / 2)];
+  const midMean = frameMeans[Math.floor(nFrames / 2)];
+  let varSum = 0;
+  for (let i = 0; i < nPx; i++) {
+    const d = mid[i] - midMean;
+    varSum += d * d;
+  }
+  const spatialContrast = Number(Math.sqrt(varSum / nPx).toFixed(2));
+  if (spatialContrast < 6.0) {
+    return {
+      validWorkpiece: false,
+      steadyFraming: true,
+      spatialContrast,
+      globalShake: 0,
+      evmActivity: 0,
+      dominantOscHz: 0,
+      reason: "Featureless or blank surface (lens covered or empty wall) — place workpiece in frame.",
+    };
+  }
+
+  // 3. Global consecutive frame difference (camera shake detector after exposure normalization)
+  let shakeSum = 0;
+  for (let t = 1; t < nFrames; t++) {
+    const a = frames[t - 1];
+    const b = frames[t];
+    const da = targetMean - frameMeans[t - 1];
+    const db = targetMean - frameMeans[t];
+    let diff = 0;
+    for (let i = 0; i < nPx; i += 2) {
+      diff += Math.abs(b[i] + db - (a[i] + da));
+    }
+    shakeSum += diff / Math.ceil(nPx / 2);
+  }
+  const globalShake = Number((shakeSum / (nFrames - 1)).toFixed(2));
+  const steadyFraming = globalShake <= 16.0;
+  if (!steadyFraming) {
+    return {
+      validWorkpiece: true,
+      steadyFraming: false,
+      spatialContrast,
+      globalShake,
+      evmActivity: 0,
+      dominantOscHz: 0,
+      reason: `Excessive camera/object motion (Δ=${globalShake.toFixed(1)}) — hold steady for 1 second.`,
+    };
+  }
+
+  // 4. 4x4 Eulerian spatial grid temporal signals -> RMS & DFT frequency
+  const grid = 4;
+  const cellW = Math.max(1, Math.floor(width / grid));
+  const cellH = Math.max(1, Math.floor(height / grid));
+  const numCells = grid * grid;
+  const series = Array.from({ length: numCells }, () => new Float64Array(nFrames));
+
+  for (let t = 0; t < nFrames; t++) {
+    const f = frames[t];
+    const offset = targetMean - frameMeans[t];
+    for (let gy = 0; gy < grid; gy++) {
+      for (let gx = 0; gx < grid; gx++) {
+        let sum = 0;
+        let cnt = 0;
+        const y0 = gy * cellH;
+        const y1 = Math.min(height, y0 + cellH);
+        const x0 = gx * cellW;
+        const x1 = Math.min(width, x0 + cellW);
+        for (let y = y0; y < y1; y++) {
+          const row = y * width;
+          for (let x = x0; x < x1; x++) {
+            sum += f[row + x] + offset;
+            cnt++;
+          }
+        }
+        series[gy * grid + gx][t] = cnt > 0 ? sum / cnt : targetMean;
+      }
+    }
+  }
+
+  let bestCell = 0;
+  let maxCellVar = -1;
+  let rmsSum = 0;
+  for (let c = 0; c < numCells; c++) {
+    const s = series[c];
+    let m = 0;
+    for (let t = 0; t < nFrames; t++) m += s[t];
+    m /= nFrames;
+    let v = 0;
+    for (let t = 0; t < nFrames; t++) {
+      const d = s[t] - m;
+      v += d * d;
+    }
+    const rms = Math.sqrt(v / nFrames);
+    rmsSum += rms;
+    if (rms > maxCellVar) {
+      maxCellVar = rms;
+      bestCell = c;
+    }
+  }
+  const evmActivity = Number((rmsSum / numCells).toFixed(2));
+
+  // DFT on strongest spatial cell (k >= 1 up to Nyquist)
+  const bestSig = series[bestCell];
+  let meanBest = 0;
+  for (let t = 0; t < nFrames; t++) meanBest += bestSig[t];
+  meanBest /= nFrames;
+
+  let bestK = 1;
+  let bestMag = -1;
+  const maxK = Math.max(1, Math.floor(nFrames / 2));
+  for (let k = 1; k <= maxK; k++) {
+    let re = 0;
+    let im = 0;
+    const angStep = (-2 * Math.PI * k) / nFrames;
+    for (let t = 0; t < nFrames; t++) {
+      const v = bestSig[t] - meanBest;
+      re += v * Math.cos(angStep * t);
+      im += v * Math.sin(angStep * t);
+    }
+    const mag = re * re + im * im;
+    if (mag > bestMag) {
+      bestMag = mag;
+      bestK = k;
+    }
+  }
+  const dominantOscHz = Number(((bestK * fps) / nFrames).toFixed(2));
+
+  return {
+    validWorkpiece: true,
+    steadyFraming: true,
+    spatialContrast,
+    globalShake,
+    evmActivity,
+    dominantOscHz,
+    reason: `Workpiece locked (contrast ${spatialContrast.toFixed(1)}, EVM Δ ${evmActivity.toFixed(2)} @ ${dominantOscHz} Hz).`,
+  };
+}

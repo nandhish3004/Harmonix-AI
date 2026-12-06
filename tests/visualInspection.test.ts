@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  analyzeEulerianFrameSequence,
   analyzeSurfacePixelsInBrowser,
   computeQuadGeometry,
   computeScaleCalibration,
@@ -86,4 +87,31 @@ test("analyzeSurfacePixelsInBrowser passes clean plate and catches defects on ma
   const dirtyRes = analyzeSurfacePixelsInBrowser(dirtyRgba, w, h, geo);
   assert.equal(dirtyRes.summary.verdict, "FAIL");
   assert.ok(dirtyRes.summary.total_defects >= 1);
+});
+
+test("analyzeEulerianFrameSequence rejects featureless frame and heavy shake, verifies textured target", () => {
+  const w = 32;
+  const h = 32;
+  // 1. Blank featureless wall
+  const blankFrames = Array.from({ length: 12 }, () => new Uint8Array(w * h).fill(110));
+  const blankRes = analyzeEulerianFrameSequence(blankFrames, w, h, 24);
+  assert.equal(blankRes.validWorkpiece, false);
+
+  // 2. Textured board with subtle 4 Hz micro-oscillation
+  const validFrames = Array.from({ length: 24 }, (_, t) => {
+    const f = new Uint8Array(w * h);
+    const osc = Math.round(4 * Math.sin((2 * Math.PI * 4 * t) / 24));
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const edge = x >= 6 && x <= 25 && y >= 6 && y <= 25 ? 165 : 55;
+        f[y * w + x] = Math.max(0, Math.min(255, edge + (x < 16 && y < 16 ? osc : 0)));
+      }
+    }
+    return f;
+  });
+  const validRes = analyzeEulerianFrameSequence(validFrames, w, h, 24);
+  assert.equal(validRes.validWorkpiece, true);
+  assert.equal(validRes.steadyFraming, true);
+  assert.ok(validRes.spatialContrast > 20);
+  assert.equal(validRes.dominantOscHz, 4);
 });
