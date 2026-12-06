@@ -223,6 +223,9 @@ export default function SurfaceProfilePage() {
       "harmonix_thickness",
       selectedId === "al6061" || selectedId === "steel" ? "3.0" : "1.6"
     );
+    // Clear stale cached peak frequency so Chladni modes recompute dynamically for the chosen material
+    localStorage.removeItem("harmonix_peak_freq");
+    localStorage.removeItem("harmonix_freq_source");
   }, [selectedId, selectedProfile]);
 
   const handleConfirm = () => {

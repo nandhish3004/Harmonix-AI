@@ -821,6 +821,11 @@ export default function WorkpieceScanPage() {
 
     lockBoundary();
     if (typeof window !== "undefined") {
+      // Clear previous board's cached modal frequencies & verification so new scan recalculates fresh
+      localStorage.removeItem("harmonix_peak_freq");
+      localStorage.removeItem("harmonix_measured_freq");
+      localStorage.removeItem("harmonix_freq_source");
+      localStorage.removeItem("harmonix_chladni_verified");
       localStorage.setItem("harmonix_boundary", JSON.stringify(polygonCoords));
       localStorage.setItem("harmonix_calibration", JSON.stringify(calib));
       localStorage.setItem(

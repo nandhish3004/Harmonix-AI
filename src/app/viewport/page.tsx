@@ -612,13 +612,9 @@ export default function ChladniViewportPage() {
 
       const srcType = localStorage.getItem("harmonix_freq_source");
       const measFreq = Number(localStorage.getItem("harmonix_measured_freq"));
-      const savedPeak = Number(localStorage.getItem("harmonix_peak_freq"));
       if (srcType === "measured" && Number.isFinite(measFreq) && measFreq >= 80) {
         setFrequency(Math.round(measFreq));
         setFreqSource("measured");
-      } else if (Number.isFinite(savedPeak) && savedPeak >= 80) {
-        setFrequency(Math.round(savedPeak));
-        setFreqSource("theoretical");
       } else if (defaultMode) {
         setFrequency(defaultMode.freqHz);
         setFreqSource("theoretical");
@@ -687,17 +683,20 @@ export default function ChladniViewportPage() {
         const ac = new AudioCtx();
         const osc = ac.createOscillator();
         const g = ac.createGain();
+        const f0 = Math.max(120, Math.min(3500, modes[0]?.freqHz ?? solvedHz * 0.5));
+        const f1 = Math.max(120, Math.min(3500, modes[1]?.freqHz ?? solvedHz * 0.78));
         osc.type = "sine";
-        osc.frequency.setValueAtTime(Math.max(120, solvedHz * 0.72), ac.currentTime);
-        osc.frequency.exponentialRampToValueAtTime(solvedHz, ac.currentTime + 0.55);
+        osc.frequency.setValueAtTime(f0, ac.currentTime);
+        osc.frequency.linearRampToValueAtTime(f1, ac.currentTime + 0.35);
+        osc.frequency.linearRampToValueAtTime(solvedHz, ac.currentTime + 0.72);
         g.gain.setValueAtTime(0.01, ac.currentTime);
-        g.gain.linearRampToValueAtTime(0.18, ac.currentTime + 0.12);
-        g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 0.75);
+        g.gain.linearRampToValueAtTime(0.18, ac.currentTime + 0.1);
+        g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 0.95);
         osc.connect(g);
         g.connect(ac.destination);
         osc.start();
-        osc.stop(ac.currentTime + 0.78);
-        setTimeout(() => ac.close().catch(() => {}), 900);
+        osc.stop(ac.currentTime + 0.98);
+        setTimeout(() => ac.close().catch(() => {}), 1100);
       }
     } catch {
       // speaker excitation optional
@@ -838,7 +837,7 @@ export default function ChladniViewportPage() {
       );
     }
     if (oscRef.current && audioCtxRef.current) {
-      oscRef.current.frequency.setValueAtTime(frequency, audioCtxRef.current.currentTime);
+      oscRef.current.frequency.setTargetAtTime(frequency, audioCtxRef.current.currentTime, 0.025);
     }
   }, [frequency, activeMode.m, activeMode.n, activeMode.label, viewMode, updateParameters]);
 
