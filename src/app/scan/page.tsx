@@ -842,6 +842,7 @@ export default function WorkpieceScanPage() {
       localStorage.removeItem("harmonix_measured_freq");
       localStorage.removeItem("harmonix_freq_source");
       localStorage.removeItem("harmonix_chladni_verified");
+      localStorage.removeItem("harmonix_inspection_result");
       localStorage.setItem("harmonix_boundary", JSON.stringify(polygonCoords));
       localStorage.setItem("harmonix_calibration", JSON.stringify(calib));
       localStorage.setItem(

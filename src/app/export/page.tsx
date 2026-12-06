@@ -25,6 +25,11 @@ import { HudBadge } from "@/components/ui/HudBadge";
 import { createClient } from "@/utils/supabase/client";
 import {
   VisualInspectionResult,
+  Point2D,
+  DetectedDefect,
+  InspectionTolerances,
+  analyzeSurfacePixelsInBrowser,
+  buildInspectionReport,
   computeQuadGeometry,
   getStoredBoundary,
   getStoredCalibration,
@@ -33,6 +38,7 @@ import {
   getStoredTolerances,
   hasStoredScan,
 } from "@/utils/visualInspection";
+import { inspectSurfaceBackend } from "@/utils/aiClient";
 import {
   evalPlateMechanics,
   getStoredActiveMode,
@@ -41,6 +47,82 @@ import {
   getStoredStandoffs,
   getStoredThickness,
 } from "@/utils/physics";
+
+const INITIAL_BOUNDARY: Point2D[] = [
+  { x: 55, y: 55, label: "P1" },
+  { x: 305, y: 55, label: "P2" },
+  { x: 305, y: 315, label: "P3" },
+  { x: 55, y: 315, label: "P4" },
+];
+
+function syncInspectionWithCurrentState(
+  stored: VisualInspectionResult,
+  quad: Point2D[],
+  mmPerPx: number | null,
+  tol: InspectionTolerances
+): VisualInspectionResult {
+  const calibrated = mmPerPx !== null && Number.isFinite(mmPerPx) && mmPerPx > 0;
+  const freshGeom = computeQuadGeometry(
+    quad,
+    calibrated ? mmPerPx : null,
+    stored.geometry?.straightness_rmse_px ?? 0
+  );
+  const syncedDefects: DetectedDefect[] = (stored.defects ?? []).map((d) => ({
+    ...d,
+    area_mm2:
+      calibrated && mmPerPx
+        ? Number((d.area_px * mmPerPx * mmPerPx).toFixed(3))
+        : null,
+    length_mm:
+      calibrated && mmPerPx
+        ? Number((d.length_px * mmPerPx).toFixed(2))
+        : null,
+  }));
+  const uniformity = stored.uniformity ?? {
+    uniformity_pct: 100,
+    mean_delta_e: 0,
+    p90_delta_e: 0,
+    max_delta_e: 0,
+    glare_pct: 0,
+    dominant_hex: "#1E293B",
+  };
+  return buildInspectionReport(
+    stored.engine || "Surface Quality Engine",
+    freshGeom,
+    uniformity,
+    syncedDefects,
+    tol
+  );
+}
+
+async function loadImagePixels(
+  dataUrl: string
+): Promise<{ blob: Blob; rgba: Uint8ClampedArray; width: number; height: number } | null> {
+  try {
+    const res = await fetch(dataUrl);
+    const blob = await res.blob();
+    const img = new Image();
+    img.src = dataUrl;
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error("Image decode failed"));
+    });
+    const maxDim = 512;
+    const scale = Math.min(1, maxDim / Math.max(1, img.naturalWidth, img.naturalHeight));
+    const width = Math.max(32, Math.round(img.naturalWidth * scale));
+    const height = Math.max(32, Math.round(img.naturalHeight * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0, width, height);
+    const imgData = ctx.getImageData(0, 0, width, height);
+    return { blob, rgba: imgData.data, width, height };
+  } catch {
+    return null;
+  }
+}
 
 export default function VisualInspectionReportPage() {
   const router = useRouter();
@@ -54,8 +136,10 @@ export default function VisualInspectionReportPage() {
   const [thumbUrl, setThumbUrl] = useState<string | null>(null);
   const [surfaceName, setSurfaceName] = useState("FR-4 / PCB Laminate");
   const [refLabel, setRefLabel] = useState("Uncalibrated (px)");
-  const [boundary, setBoundary] = useState(() => getStoredBoundary());
+  const [thicknessMm, setThicknessMm] = useState<number>(1.6);
+  const [boundary, setBoundary] = useState<Point2D[]>(INITIAL_BOUNDARY);
   const [inspection, setInspection] = useState<VisualInspectionResult | null>(null);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [modalSummary, setModalSummary] = useState<{
     modeIndices: string;
     modeName: string;
@@ -75,6 +159,7 @@ export default function VisualInspectionReportPage() {
   const [syncError, setSyncError] = useState<string | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
     const now = new Date();
     setGeneratedAt(now.toISOString().replace("T", " ").slice(0, 19) + " UTC");
     setCertId(`HX-${now.getFullYear()}-${String(Math.floor(1000 + (now.getTime() % 9000)))}V`);
@@ -89,8 +174,9 @@ export default function VisualInspectionReportPage() {
     setSurfaceName(prof.name);
     setRefLabel(cal.refLabel);
 
+    let thumb: string | null = null;
     try {
-      const thumb =
+      thumb =
         localStorage.getItem("harmonix_scan_warped") ||
         localStorage.getItem("harmonix_scan_thumb");
       if (thumb) setThumbUrl(thumb);
@@ -102,6 +188,7 @@ export default function VisualInspectionReportPage() {
     try {
       const mat = getStoredMaterial();
       const thick = getStoredThickness();
+      setThicknessMm(thick);
       const geo = getStoredPlateGeometry();
       const mode = getStoredActiveMode();
       const standoffs = getStoredStandoffs().map((s) => ({ nx: s.x / 360, ny: s.y / 320 }));
@@ -111,7 +198,7 @@ export default function VisualInspectionReportPage() {
       setModalSummary({
         modeIndices: mode.indices,
         modeName: mode.name,
-        freqHz: Number.isFinite(measHz) && measHz > 40 ? measHz : mode.freqHz,
+        freqHz: Number.isFinite(measHz) && measHz > 40 ? Number(measHz.toFixed(1)) : mode.freqHz,
         peakStressMpa: Number(mech.vonMisesMpa.toFixed(1)),
         safetyScore: Number.isFinite(savedScore) && savedScore > 0 ? savedScore : 88,
       });
@@ -119,48 +206,97 @@ export default function VisualInspectionReportPage() {
       // ignore
     }
 
+    const mmPerPx = cal.calibrated ? cal.mmPerPx : null;
     const storedRes = getStoredInspectionResult();
     if (storedRes) {
-      setInspection(storedRes);
-    } else {
-      // Build geometric-only baseline if user jumped directly to export before running /inspect
-      const geom = computeQuadGeometry(quad, cal.calibrated ? cal.mmPerPx : null);
-      const squareOk = geom.squareness_err_deg <= tol.maxSquarenessDeg;
-      setInspection({
-        engine: "Geometry-Only Baseline (Run /inspect for Surface Defect Scan)",
-        geometry: geom,
-        uniformity: {
-          uniformity_pct: 100,
-          mean_delta_e: 0,
-          p90_delta_e: 0,
-          max_delta_e: 0,
-          glare_pct: 0,
-          dominant_hex: "#1E293B",
-        },
-        defects: [],
-        summary: {
-          verdict: squareOk ? "PASS" : "FAIL",
-          health_score: squareOk ? 90 : 60,
-          total_defects: 0,
-          high_severity: 0,
-          medium_severity: 0,
-          total_defect_px2: 0,
-          total_defect_mm2: geom.calibrated ? 0 : null,
-        },
-        checks: [
-          {
-            name: "Squareness Error",
-            measured: `${geom.squareness_err_deg.toFixed(2)}°`,
-            limit: `<= ${tol.maxSquarenessDeg.toFixed(1)}°`,
-            passed: squareOk,
-          },
-        ],
-        timestamp: now.toISOString(),
-      });
+      setInspection(syncInspectionWithCurrentState(storedRes, quad, mmPerPx, tol));
+      return () => {
+        cancelled = true;
+      };
     }
+
+    // Auto-run surface inspection if a captured workpiece image exists without cached /inspect result
+    if (thumb) {
+      setIsAnalyzing(true);
+      (async () => {
+        const decoded = await loadImagePixels(thumb!);
+        if (cancelled) return;
+        if (decoded) {
+          let result: VisualInspectionResult | null = await inspectSurfaceBackend(decoded.blob, {
+            mmPerPx,
+            isWarped: true,
+            corners: quad.map((p) => ({ x: p.x, y: p.y })),
+            tolerances: tol,
+          });
+          if (!result) {
+            const baseGeom = computeQuadGeometry(quad, mmPerPx);
+            result = analyzeSurfacePixelsInBrowser(
+              decoded.rgba,
+              decoded.width,
+              decoded.height,
+              baseGeom,
+              tol
+            );
+          }
+          if (cancelled) return;
+          const synced = syncInspectionWithCurrentState(result, quad, mmPerPx, tol);
+          try {
+            localStorage.setItem("harmonix_inspection_result", JSON.stringify(synced));
+          } catch {
+            // ignore storage quota errors
+          }
+          setInspection(synced);
+          setIsAnalyzing(false);
+          return;
+        }
+        setIsAnalyzing(false);
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // Fallback: geometric-only baseline when no image is stored
+    const geom = computeQuadGeometry(quad, mmPerPx);
+    const squareOk = geom.squareness_err_deg <= tol.maxSquarenessDeg;
+    setInspection({
+      engine: "Geometry-Only Baseline (Capture scan & run Surface Inspect for full QC)",
+      geometry: geom,
+      uniformity: {
+        uniformity_pct: 100,
+        mean_delta_e: 0,
+        p90_delta_e: 0,
+        max_delta_e: 0,
+        glare_pct: 0,
+        dominant_hex: "#1E293B",
+      },
+      defects: [],
+      summary: {
+        verdict: squareOk ? "PASS" : "FAIL",
+        health_score: squareOk ? 90 : 60,
+        total_defects: 0,
+        high_severity: 0,
+        medium_severity: 0,
+        total_defect_px2: 0,
+        total_defect_mm2: geom.calibrated ? 0 : null,
+      },
+      checks: [
+        {
+          name: "Corner Squareness",
+          measured: `±${geom.squareness_err_deg.toFixed(1)}°`,
+          limit: `<= ±${tol.maxSquarenessDeg.toFixed(1)}°`,
+          passed: squareOk,
+        },
+      ],
+      timestamp: now.toISOString(),
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const svgNormPoints = useMemo(() => {
+    if (!boundary.length) return INITIAL_BOUNDARY;
     const xs = boundary.map((p) => p.x);
     const ys = boundary.map((p) => p.y);
     const minX = Math.min(...xs);
@@ -192,9 +328,11 @@ export default function VisualInspectionReportPage() {
       projectName,
       inspectorName,
       surfaceProfile: surfaceName,
+      thicknessMm,
       calibration: refLabel,
       boundaryVerticesPx: boundary,
       inspection,
+      chladniDiagnostics: modalSummary,
     };
     triggerDownload(
       new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }),
@@ -226,6 +364,7 @@ export default function VisualInspectionReportPage() {
   };
 
   const handleExportDxf = () => {
+    if (!boundary.length) return;
     const geom = inspection?.geometry;
     const scale = geom?.calibrated && geom.mm_per_px ? geom.mm_per_px : 1;
     const minX = Math.min(...boundary.map((p) => p.x));
@@ -257,7 +396,8 @@ export default function VisualInspectionReportPage() {
       } = await supabase.auth.getUser();
 
       if (!user) {
-        setSyncStatus("synced");
+        setSyncError("Not signed in — report stays available for local JSON, CSV, DXF, and PDF export.");
+        setSyncStatus("error");
         return;
       }
 
@@ -267,7 +407,7 @@ export default function VisualInspectionReportPage() {
           user_id: user.id,
           name: `${certId} — ${projectName}`,
           material_type: surfaceName,
-          thickness_mm: 0,
+          thickness_mm: thicknessMm,
           boundary_polygon: boundary,
         } as any)
         .select()
@@ -279,9 +419,9 @@ export default function VisualInspectionReportPage() {
         .from("inspection_sessions") as any)
         .insert({
           scan_id: scanData?.id,
-          peak_frequency_hz: 0,
-          active_mode: `Visual Inspection (${refLabel})`,
-          vibration_score: inspection?.summary.health_score ?? 0,
+          peak_frequency_hz: modalSummary.freqHz,
+          active_mode: `${modalSummary.modeIndices} ${modalSummary.modeName} (${refLabel})`,
+          vibration_score: inspection?.summary.health_score ?? modalSummary.safetyScore ?? 0,
           defect_detected: inspection?.summary.verdict === "FAIL",
         } as any);
 
@@ -295,7 +435,8 @@ export default function VisualInspectionReportPage() {
     }
   };
 
-  const verdictPass = inspection?.summary.verdict !== "FAIL";
+  const isLoadingReport = isAnalyzing || inspection === null;
+  const verdictPass = !isLoadingReport && inspection.summary.verdict !== "FAIL";
   const geom = inspection?.geometry;
 
   return (
@@ -304,11 +445,11 @@ export default function VisualInspectionReportPage() {
         <HudHeader
           title="Final Report"
           step="12"
-          subtitle="Visual Metrology, OpenCV & Chladni QC Export"
-          backHref="/defects"
+          subtitle="Visual Metrology & Structural QC"
+          backHref="/inspect"
           rightAction={
-            <HudBadge variant={verdictPass ? "safe" : "danger"} dot>
-              {inspection?.summary.verdict ?? "READY"}
+            <HudBadge variant={isLoadingReport ? "neutral" : verdictPass ? "safe" : "danger"} dot>
+              {isLoadingReport ? "ANALYZING" : inspection.summary.verdict}
             </HudBadge>
           }
         />
@@ -326,10 +467,12 @@ export default function VisualInspectionReportPage() {
 
         {/* Verdict Hero Banner */}
         <div
-          className={`rounded-3xl p-4 text-white shadow-lg print:shadow-none ${
-            verdictPass
-              ? "bg-gradient-to-br from-emerald-500 to-teal-600 shadow-emerald-400/25"
-              : "bg-gradient-to-br from-red-600 to-rose-700 shadow-red-400/25"
+          className={`rounded-3xl p-4 text-white shadow-lg print:shadow-none print:border print:border-slate-300 ${
+            isLoadingReport
+              ? "bg-gradient-to-br from-slate-700 to-slate-800 shadow-slate-500/20 print:bg-slate-100 print:text-slate-900"
+              : verdictPass
+                ? "bg-gradient-to-br from-emerald-500 to-teal-600 shadow-emerald-400/25 print:bg-emerald-50 print:text-emerald-950"
+                : "bg-gradient-to-br from-red-600 to-rose-700 shadow-red-400/25 print:bg-red-50 print:text-red-950"
           }`}
         >
           <div className="flex items-start justify-between gap-3">
@@ -338,17 +481,25 @@ export default function VisualInspectionReportPage() {
                 {certId} · {generatedAt}
               </div>
               <div className="text-xl font-extrabold flex items-center gap-2 mt-1">
-                {verdictPass ? (
+                {isLoadingReport ? (
+                  <ScanLine className="w-6 h-6 animate-pulse" />
+                ) : verdictPass ? (
                   <CheckCircle2 className="w-6 h-6" />
                 ) : (
                   <AlertTriangle className="w-6 h-6" />
                 )}
-                <span>VERDICT: {inspection?.summary.verdict ?? "PASS"}</span>
+                <span>
+                  VERDICT: {isLoadingReport ? "ANALYZING..." : inspection.summary.verdict}
+                </span>
               </div>
-              <div className="text-xs opacity-90 mt-1">{inspection?.engine}</div>
+              <div className="text-xs opacity-90 mt-1">
+                {isLoadingReport ? "Computing surface uniformity and tolerances..." : inspection.engine}
+              </div>
             </div>
             <div className="text-right font-mono">
-              <div className="text-2xl font-black">{inspection?.summary.health_score ?? 100}</div>
+              <div className="text-2xl font-black">
+                {isLoadingReport ? "—" : inspection.summary.health_score}
+              </div>
               <div className="text-[10px] uppercase opacity-80">Health / 100</div>
             </div>
           </div>
@@ -421,26 +572,38 @@ export default function VisualInspectionReportPage() {
               <div>
                 <span className="text-slate-500 block text-[9px]">WIDTH × HEIGHT</span>
                 <span className="font-bold">
-                  {geom?.calibrated && geom.width_mm && geom.height_mm
-                    ? `${geom.width_mm.toFixed(1)} × ${geom.height_mm.toFixed(1)} mm`
-                    : `${geom?.width_px.toFixed(0) ?? 0} × ${geom?.height_px.toFixed(0) ?? 0} px`}
+                  {!geom
+                    ? "—"
+                    : geom.calibrated && geom.width_mm && geom.height_mm
+                      ? `${geom.width_mm.toFixed(1)} × ${geom.height_mm.toFixed(1)} mm`
+                      : `${(geom.width_px ?? 0).toFixed(0)} × ${(geom.height_px ?? 0).toFixed(0)} px`}
                 </span>
               </div>
               <div>
                 <span className="text-slate-500 block text-[9px]">AREA</span>
                 <span className="font-bold">
-                  {geom?.calibrated && geom.area_mm2
-                    ? `${geom.area_mm2.toFixed(1)} mm²`
-                    : `${Math.round(geom?.area_px2 ?? 0)} px²`}
+                  {!geom
+                    ? "—"
+                    : geom.calibrated && geom.area_mm2
+                      ? `${geom.area_mm2.toFixed(1)} mm²`
+                      : `${Math.round(geom.area_px2 ?? 0)} px²`}
                 </span>
               </div>
               <div>
                 <span className="text-slate-500 block text-[9px]">SQUARENESS ERR</span>
-                <span className="font-bold">±{geom?.squareness_err_deg.toFixed(2) ?? 0}°</span>
+                <span className="font-bold">
+                  {geom && Number.isFinite(geom.squareness_err_deg)
+                    ? `±${geom.squareness_err_deg.toFixed(2)}°`
+                    : "—"}
+                </span>
               </div>
               <div>
                 <span className="text-slate-500 block text-[9px]">ASPECT RATIO</span>
-                <span className="font-bold">{geom?.aspect_ratio.toFixed(2) ?? 1}:1</span>
+                <span className="font-bold">
+                  {geom && Number.isFinite(geom.aspect_ratio)
+                    ? `${geom.aspect_ratio.toFixed(2)}:1`
+                    : "—"}
+                </span>
               </div>
             </div>
           </div>
@@ -453,24 +616,37 @@ export default function VisualInspectionReportPage() {
             <span>2. Surface Finish &amp; Defect Summary ({surfaceName})</span>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
-            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23]">
+            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23] print:bg-slate-50 print:text-slate-900">
               <span className="text-[9px] text-slate-500 block">UNIFORMITY</span>
-              <span className="font-bold">{inspection?.uniformity.uniformity_pct.toFixed(1)}%</span>
-            </div>
-            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23]">
-              <span className="text-[9px] text-slate-500 block">MEAN / P90 ΔE</span>
               <span className="font-bold">
-                {inspection?.uniformity.mean_delta_e.toFixed(1)} / {inspection?.uniformity.p90_delta_e.toFixed(1)}
+                {Number.isFinite(inspection?.uniformity?.uniformity_pct)
+                  ? `${inspection!.uniformity.uniformity_pct.toFixed(1)}%`
+                  : "—"}
               </span>
             </div>
-            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23]">
-              <span className="text-[9px] text-slate-500 block">SPECULAR GLARE</span>
-              <span className="font-bold">{inspection?.uniformity.glare_pct.toFixed(1)}%</span>
+            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23] print:bg-slate-50 print:text-slate-900">
+              <span className="text-[9px] text-slate-500 block">MEAN / P90 ΔE</span>
+              <span className="font-bold">
+                {Number.isFinite(inspection?.uniformity?.mean_delta_e) &&
+                Number.isFinite(inspection?.uniformity?.p90_delta_e)
+                  ? `${inspection!.uniformity.mean_delta_e.toFixed(1)} / ${inspection!.uniformity.p90_delta_e.toFixed(1)}`
+                  : "—"}
+              </span>
             </div>
-            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23]">
+            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23] print:bg-slate-50 print:text-slate-900">
+              <span className="text-[9px] text-slate-500 block">SPECULAR GLARE</span>
+              <span className="font-bold">
+                {Number.isFinite(inspection?.uniformity?.glare_pct)
+                  ? `${inspection!.uniformity.glare_pct.toFixed(1)}%`
+                  : "—"}
+              </span>
+            </div>
+            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23] print:bg-slate-50 print:text-slate-900">
               <span className="text-[9px] text-slate-500 block">DEFECTS FOUND</span>
               <span className="font-bold">
-                {inspection?.summary.total_defects ?? 0} ({inspection?.summary.high_severity ?? 0} high)
+                {inspection
+                  ? `${inspection.summary.total_defects ?? 0} (${inspection.summary.high_severity ?? 0} high)`
+                  : "—"}
               </span>
             </div>
           </div>
@@ -486,12 +662,12 @@ export default function VisualInspectionReportPage() {
             {(inspection?.checks ?? []).map((c) => (
               <div
                 key={c.name}
-                className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-[#101F23]"
+                className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-[#101F23] print:bg-slate-50 print:text-slate-900"
               >
                 <span>
                   {c.name} <span className="opacity-60">({c.limit})</span>
                 </span>
-                <span className={c.passed ? "text-emerald-600 dark:text-[#4ADE80] font-bold" : "text-red-500 font-bold"}>
+                <span className={c.passed ? "text-emerald-600 dark:text-[#4ADE80] font-bold print:text-emerald-700" : "text-red-500 font-bold print:text-red-700"}>
                   {c.measured} · {c.passed ? "PASS" : "FAIL"}
                 </span>
               </div>
@@ -506,23 +682,23 @@ export default function VisualInspectionReportPage() {
             <span>4. Chladni Grains &amp; Structural Diagnostics</span>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
-            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23]">
+            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23] print:bg-slate-50 print:text-slate-900">
               <span className="text-[9px] text-slate-500 block">ACTIVE MODE</span>
               <span className="font-bold">
                 {modalSummary.modeIndices} {modalSummary.modeName}
               </span>
             </div>
-            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23]">
+            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23] print:bg-slate-50 print:text-slate-900">
               <span className="text-[9px] text-slate-500 block">RESONANT f</span>
               <span className="font-bold">{modalSummary.freqHz} Hz</span>
             </div>
-            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23]">
+            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23] print:bg-slate-50 print:text-slate-900">
               <span className="text-[9px] text-slate-500 block">PEAK STRESS</span>
               <span className="font-bold">{modalSummary.peakStressMpa} MPa</span>
             </div>
-            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23]">
+            <div className="p-2 rounded-lg bg-slate-50 dark:bg-[#101F23] print:bg-slate-50 print:text-slate-900">
               <span className="text-[9px] text-slate-500 block">SAFETY SCORE</span>
-              <span className="font-bold text-emerald-600 dark:text-[#4ADE80]">
+              <span className="font-bold text-emerald-600 dark:text-[#4ADE80] print:text-emerald-700">
                 {modalSummary.safetyScore}/100
               </span>
             </div>
@@ -537,7 +713,13 @@ export default function VisualInspectionReportPage() {
               size="lg"
               fullWidth
               onClick={async () => {
-                const text = `HARMONIX Visual QC ${certId}: ${inspection?.summary.verdict}, Health ${inspection?.summary.health_score}/100, Uniformity ${inspection?.uniformity.uniformity_pct}%, Defects ${inspection?.summary.total_defects}.`;
+                const verdictStr = inspection?.summary.verdict ?? "PENDING";
+                const healthStr = inspection?.summary.health_score ?? "—";
+                const unifStr = Number.isFinite(inspection?.uniformity?.uniformity_pct)
+                  ? `${inspection!.uniformity.uniformity_pct.toFixed(1)}%`
+                  : "—";
+                const defectCount = inspection?.summary.total_defects ?? 0;
+                const text = `HARMONIX QC ${certId}: ${verdictStr}, Health ${healthStr}/100, Uniformity ${unifStr}, Defects ${defectCount}, Modal ${modalSummary.modeIndices} @ ${modalSummary.freqHz} Hz.`;
                 if (typeof navigator !== "undefined" && navigator.share) {
                   await navigator.share({ title: certId, text }).catch(() => {});
                 } else {
