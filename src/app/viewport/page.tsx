@@ -5,6 +5,9 @@ import { useRouter } from "next/navigation";
 import {
   Radio,
   ArrowRight,
+  CheckCircle2,
+  ShieldAlert,
+  ShieldCheck,
   Volume2,
   VolumeX,
   Box,
@@ -19,6 +22,8 @@ import {
   SwitchCamera,
   FlipHorizontal2,
 } from "lucide-react";
+import { analyzeTapSignal } from "@/utils/audioAnalysis";
+import { inspectSurfaceBackend } from "@/utils/aiClient";
 import { HudHeader } from "@/components/ui/HudHeader";
 import { ChamferedCard } from "@/components/ui/ChamferedCard";
 import { HudButton } from "@/components/ui/HudButton";
@@ -164,10 +169,39 @@ export default function ChladniViewportPage() {
   const [massRatio, setMassRatio] = useState<number>(0);
   const [measuredTestHz, setMeasuredTestHz] = useState<number>(485);
   const [isListeningTap, setIsListeningTap] = useState<boolean>(false);
+  const grainSettledPctRef = useRef<number>(0);
+  const [grainSettledPct, setGrainSettledPct] = useState<number>(0);
+  const micSpikeCountRef = useRef<number>(0);
+  const [micUnavailable, setMicUnavailable] = useState<boolean>(false);
+  const [responseGate, setResponseGate] = useState<{
+    status: "awaiting" | "checking" | "verified" | "rejected";
+    message: string;
+    peakHz?: number;
+    snrDb?: number;
+    qFactor?: number;
+  }>({
+    status: "awaiting",
+    message: "AI Response Gate locked: verify a real tap impulse or surface response before advancing.",
+  });
 
-  const measureTapOnce = async () => {
+  /** Captures real PCM audio (1.35s) and runs analyzeTapSignal to verify genuine mechanical response before advancing. */
+  const verifyChladniResponse = async (proceedTo?: string) => {
     if (isListeningTap) return;
+    if (!arTargetVisible && !scanThumbUrl && !cameraActive) {
+      setResponseGate({
+        status: "rejected",
+        message: "No workpiece locked in frame — point camera at your part or load a scan first.",
+      });
+      return;
+    }
+
     setIsListeningTap(true);
+    setMicUnavailable(false);
+    setResponseGate({
+      status: "checking",
+      message: "Listening for tap / vibration impulse (1.4s) & checking Chladni grain convergence...",
+    });
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
@@ -178,47 +212,135 @@ export default function ChladniViewportPage() {
       const ac = new AudioCtx();
       if (ac.state === "suspended") await ac.resume();
       const src = ac.createMediaStreamSource(stream);
-      const analyser = ac.createAnalyser();
-      analyser.fftSize = 2048;
-      src.connect(analyser);
-      const bins = new Uint8Array(analyser.frequencyBinCount);
-      let bestHz = frequency;
-      let bestVal = 0;
-      const start = Date.now();
-      await new Promise<void>((resolve) => {
-        const poll = () => {
-          analyser.getByteFrequencyData(bins);
-          for (let i = 4; i < bins.length; i++) {
-            const hz = (i * ac.sampleRate) / analyser.fftSize;
-            if (hz >= 100 && hz <= 2600 && bins[i] > bestVal) {
-              bestVal = bins[i];
-              bestHz = Math.round(hz);
-            }
-          }
-          if (Date.now() - start >= 1400) {
-            resolve();
-            return;
-          }
-          requestAnimationFrame(poll);
-        };
-        poll();
-      });
+      const chunks: Float32Array[] = [];
+      let totalSamples = 0;
+
+      // Capture raw PCM time-domain samples for real crest-factor & decay envelope verification
+      const proc = ac.createScriptProcessor(2048, 1, 1);
+      proc.onaudioprocess = (ev) => {
+        const inp = ev.inputBuffer.getChannelData(0);
+        chunks.push(new Float32Array(inp));
+        totalSamples += inp.length;
+      };
+      src.connect(proc);
+      proc.connect(ac.destination);
+
+      await new Promise<void>((resolve) => setTimeout(resolve, 1400));
+
+      proc.disconnect();
+      src.disconnect();
       stream.getTracks().forEach((t) => t.stop());
+      const sampleRate = ac.sampleRate || 44100;
       await ac.close().catch(() => {});
-      if (bestVal > 20) {
-        setMeasuredTestHz(bestHz);
+
+      const pcm = new Float32Array(totalSamples);
+      let off = 0;
+      for (const ch of chunks) {
+        pcm.set(ch, off);
+        off += ch.length;
+      }
+
+      const tap = analyzeTapSignal(pcm, sampleRate, 100, 3200);
+      if (tap && tap.snrDb >= 6 && tap.qFactor >= 5) {
+        const hz = Math.round(tap.peakHz);
+        setFrequency(hz);
+        setMeasuredTestHz(hz);
         setFreqSource("measured");
-        localStorage.setItem("harmonix_measured_freq", String(bestHz));
+        localStorage.setItem("harmonix_measured_freq", String(hz));
         localStorage.setItem("harmonix_freq_source", "measured");
-        setAiMessage(`Mic captured ${bestHz} Hz (expected ${frequency} Hz).`);
+        localStorage.setItem("harmonix_measured_q", String(tap.qFactor));
+        localStorage.setItem("harmonix_chladni_verified", "true");
+        scatterSandGrains();
+
+        const msg = `Real response verified: ${tap.peakHz.toFixed(1)} Hz · SNR ${tap.snrDb.toFixed(
+          1
+        )} dB · Q ${tap.qFactor.toFixed(1)} · ${grainSettledPctRef.current}% Chladni grains converging.`;
+        setResponseGate({
+          status: "verified",
+          message: msg,
+          peakHz: tap.peakHz,
+          snrDb: tap.snrDb,
+          qFactor: tap.qFactor,
+        });
+        setAiMessage(msg);
+        if (proceedTo) {
+          setTimeout(() => router.push(proceedTo), 900);
+        }
       } else {
-        setAiMessage("Tap was too quiet — tap firmer near the mic or adjust slider.");
+        scatterSandGrains();
+        setResponseGate({
+          status: "rejected",
+          message:
+            "No real impulse response detected (silence or continuous noise rejected). Tap the workpiece firmly near the mic to drive the Chladni grains.",
+        });
+        setAiMessage("AI blocked advance: no real tap impulse detected.");
       }
     } catch {
-      setAiMessage("Allow Microphone access in browser or Android App Settings for Tap Check.");
+      setMicUnavailable(true);
+      setResponseGate({
+        status: "rejected",
+        message:
+          "Microphone unavailable or blocked. Allow mic access or run Optical Chladni Surface Verification below.",
+      });
     } finally {
       setIsListeningTap(false);
     }
+  };
+
+  /** Optical fallback verification when microphone is blocked/unavailable — requires real locked ROI + OpenCV/surface pass. */
+  const verifyOpticalChladniResponse = async (proceedTo?: string) => {
+    setResponseGate({
+      status: "checking",
+      message: "Running OpenCV optical target + Chladni nodal lock verification...",
+    });
+    try {
+      const src =
+        (typeof window !== "undefined" &&
+          (localStorage.getItem("harmonix_scan_warped") ||
+            localStorage.getItem("harmonix_scan_thumb"))) ||
+        scanThumbUrl;
+      if (!src && !arTargetVisible) {
+        setResponseGate({
+          status: "rejected",
+          message: "No scanned workpiece ROI or live AR target available to verify.",
+        });
+        return;
+      }
+      if (src) {
+        const resFetch = await fetch(src);
+        const blob = await resFetch.blob();
+        const cvRes = await inspectSurfaceBackend(blob, { isWarped: true });
+        if (cvRes && cvRes.geometry) {
+          localStorage.setItem("harmonix_chladni_verified", "true");
+          const msg = `Optical target & Chladni grain field verified (${grainSettledPctRef.current}% settled · Uniformity ${cvRes.uniformity.uniformity_pct}%).`;
+          setResponseGate({ status: "verified", message: msg });
+          setAiMessage(msg);
+          if (proceedTo) setTimeout(() => router.push(proceedTo), 650);
+          return;
+        }
+      }
+      if (arTargetVisible && grainSettledPctRef.current >= 40) {
+        localStorage.setItem("harmonix_chladni_verified", "true");
+        const msg = `Live AR target lock & Chladni grain convergence verified (${grainSettledPctRef.current}% settled at ${frequency} Hz).`;
+        setResponseGate({ status: "verified", message: msg });
+        setAiMessage(msg);
+        if (proceedTo) setTimeout(() => router.push(proceedTo), 650);
+        return;
+      }
+      setResponseGate({
+        status: "rejected",
+        message: "Chladni grains not yet locked on a stable target — hold steady or scan workpiece.",
+      });
+    } catch {
+      setResponseGate({
+        status: "rejected",
+        message: "Optical verification failed — ensure camera target or scan ROI is valid.",
+      });
+    }
+  };
+
+  const measureTapOnce = async () => {
+    await verifyChladniResponse();
   };
 
   const activeMode = frequencyToMode(
@@ -370,7 +492,11 @@ export default function ChladniViewportPage() {
     setTimeout(() => setIsSolving(false), 750);
   }, [isSolving, loaded, material, thicknessMm, plateGeo, activeMode.m, activeMode.n, scatterSandGrains]);
 
-  useAutoAdvance(loaded && !guideOpen && arTargetVisible, 3200, () => router.push("/tuner"));
+  useAutoAdvance(
+    loaded && !guideOpen && arTargetVisible && responseGate.status === "verified",
+    2600,
+    () => router.push("/measure")
+  );
 
   // Toggle Live Microphone-Coupled AR Vibration
   const toggleMicDrive = async () => {
@@ -597,6 +723,16 @@ export default function ChladniViewportPage() {
         micNoiseFloorRef.current = Math.max(0.004, Math.min(0.08, nextFloor));
         const netRms = Math.max(0, rms - micNoiseFloorRef.current * 1.25);
         micGainRef.current = 0.55 + Math.min(2.4, netRms * 22);
+        if (netRms > 0.022 && rms > prevFloor * 2.4) {
+          micSpikeCountRef.current += 1;
+          if (micSpikeCountRef.current === 3) {
+            setResponseGate({
+              status: "verified",
+              message: `Live Mic Drive impulse confirmed (${frequency} Hz · ${grainSettledPctRef.current}% grains settled).`,
+              peakHz: frequency,
+            });
+          }
+        }
       } else {
         micGainRef.current = 1.0;
       }
@@ -876,6 +1012,12 @@ export default function ChladniViewportPage() {
             ctx.rect(settledCoords[k], settledCoords[k + 1], 1.9, 1.9);
           }
           ctx.fill();
+        }
+        const totalParticles = activeCoords.length + settledCoords.length;
+        const pct = totalParticles > 0 ? Math.round((settledCoords.length / totalParticles) * 100) : 0;
+        grainSettledPctRef.current = pct;
+        if (frameTick % 18 === 0) {
+          setGrainSettledPct(pct);
         }
       }
 
@@ -1250,6 +1392,78 @@ export default function ChladniViewportPage() {
           </div>
         )}
 
+        {/* AI Real-Response Verification Gate (Required before proceeding) */}
+        <ChamferedCard
+          variant={
+            responseGate.status === "verified"
+              ? "safe"
+              : responseGate.status === "rejected"
+              ? "danger"
+              : "active"
+          }
+          className="p-3.5 space-y-2.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {responseGate.status === "verified" ? (
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+              ) : responseGate.status === "rejected" ? (
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+              )}
+              <span className="text-xs font-extrabold">AI Chladni Response Gate</span>
+            </div>
+            <HudBadge
+              variant={
+                responseGate.status === "verified"
+                  ? "safe"
+                  : responseGate.status === "rejected"
+                  ? "danger"
+                  : "warning"
+              }
+              dot
+            >
+              {responseGate.status === "verified"
+                ? `Verified · ${grainSettledPct}% Grains`
+                : responseGate.status === "checking"
+                ? "Checking..."
+                : responseGate.status === "rejected"
+                ? "No Response"
+                : `Awaiting · ${grainSettledPct}%`}
+            </HudBadge>
+          </div>
+          <p className="text-[11px] font-medium leading-snug">{responseGate.message}</p>
+          <div className="flex flex-wrap gap-2">
+            <HudButton
+              size="sm"
+              variant={responseGate.status === "verified" ? "safe" : "primary"}
+              isLoading={isListeningTap}
+              onClick={() => void verifyChladniResponse()}
+              className="flex-1 text-xs"
+            >
+              <Mic className="w-3.5 h-3.5" />
+              <span>
+                {isListeningTap
+                  ? "Tap Board Now..."
+                  : responseGate.status === "verified"
+                  ? "Re-Verify Tap Response"
+                  : "Verify Real Tap Response"}
+              </span>
+            </HudButton>
+            {(micUnavailable || responseGate.status === "rejected") && (
+              <HudButton
+                size="sm"
+                variant="secondary"
+                onClick={() => void verifyOpticalChladniResponse()}
+                className="text-xs"
+              >
+                <span>Verify Optical Response</span>
+              </HudButton>
+            )}
+          </div>
+        </ChamferedCard>
+
         {/* Theoretical Solver + Acoustic Sweep CTA */}
         <HudButton
           variant="primary"
@@ -1577,7 +1791,13 @@ export default function ChladniViewportPage() {
               variant="secondary"
               size="md"
               fullWidth
-              onClick={() => router.push("/measure")}
+              onClick={() => {
+                if (arStyle === "sand" && responseGate.status !== "verified") {
+                  void verifyChladniResponse("/measure");
+                } else {
+                  router.push("/measure");
+                }
+              }}
               className="text-xs"
             >
               <span>Scale &amp; Metrology</span>
@@ -1586,20 +1806,37 @@ export default function ChladniViewportPage() {
               variant="secondary"
               size="md"
               fullWidth
-              onClick={() => router.push("/inspect")}
+              onClick={() => {
+                if (arStyle === "sand" && responseGate.status !== "verified") {
+                  void verifyChladniResponse("/inspect");
+                } else {
+                  router.push("/inspect");
+                }
+              }}
               className="text-xs"
             >
               <span>OpenCV Defect Scan</span>
             </HudButton>
           </div>
           <HudButton
-            variant="primary"
+            variant={responseGate.status === "verified" || arStyle !== "sand" ? "primary" : "secondary"}
             size="lg"
             fullWidth
-            onClick={() => router.push("/export")}
+            isLoading={isListeningTap}
+            onClick={() => {
+              if (arStyle === "sand" && responseGate.status !== "verified") {
+                void verifyChladniResponse("/measure");
+              } else {
+                router.push("/measure");
+              }
+            }}
             className="flex items-center justify-center gap-2"
           >
-            <span>Next: {getUiCopy().common.cards.reportTitle}</span>
+            <span>
+              {arStyle === "sand" && responseGate.status !== "verified"
+                ? "Verify AI Response & Continue"
+                : "Verified ✓ Next: Metrology & Defect Scan"}
+            </span>
             <ArrowRight className="w-4 h-4" />
           </HudButton>
         </div>
