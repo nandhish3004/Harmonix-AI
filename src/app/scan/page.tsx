@@ -80,7 +80,7 @@ export default function WorkpieceScanPage() {
   const [scanMessage, setScanMessage] = useState<string | null>(null);
   const [isAiRunning, setIsAiRunning] = useState<boolean>(false);
   const [guideOpen, setGuideOpen] = useState<boolean>(false);
-  const [aiEngine, setAiEngine] = useState<string>("On-device CV");
+  const [aiEngine, setAiEngine] = useState<string>("Smart Scan");
   const [aiConfirmed, setAiConfirmed] = useState<boolean>(false);
   const [calLengthMm, setCalLengthMm] = useState<string>("");
   const [calWidthMm, setCalWidthMm] = useState<string>("");
@@ -383,8 +383,8 @@ export default function WorkpieceScanPage() {
     if (cameraActive && !uploadedImageUrl && sharpnessScore > 0 && sharpnessScore < 14) {
       return {
         status: "low-conf" as const,
-        label: "BLURRY FRAME — HOLD STEADY",
-        detail: "Hold phone steady for sharp board edges before locking.",
+        label: "HOLD STEADY",
+        detail: "Hold camera still for sharp edges.",
         canLock: false,
         areaPct,
       };
@@ -392,8 +392,8 @@ export default function WorkpieceScanPage() {
     if (edgeConfidence < 50) {
       return {
         status: "low-conf" as const,
-        label: "LOW CONTRAST — REFRAME",
-        detail: "Place board on a plain contrasting surface with even light.",
+        label: "NEED CONTRAST",
+        detail: "Place item on a plain light or dark surface.",
         canLock: false,
         areaPct,
       };
@@ -401,8 +401,8 @@ export default function WorkpieceScanPage() {
     if (areaRatio < 0.045) {
       return {
         status: "too-far" as const,
-        label: `TOO FAR (${areaPct}% FRAME) — MOVE CLOSER`,
-        detail: "Move camera closer so the board fills at least 5%–65% of the view.",
+        label: `MOVE CLOSER (${areaPct}%)`,
+        detail: "Move closer so item fills 5%–65% of view.",
         canLock: false,
         areaPct,
       };
@@ -410,8 +410,8 @@ export default function WorkpieceScanPage() {
     if (areaRatio > 0.72 || edgeTouches >= 3 || (edgeTouches >= 2 && areaRatio > 0.6)) {
       return {
         status: "too-close" as const,
-        label: `TOO CLOSE (${areaPct}% FRAME) — MOVE BACK`,
-        detail: "Pull phone back so all 4 corners have clear margin.",
+        label: `MOVE BACK (${areaPct}%)`,
+        detail: "Pull back so all 4 corners fit inside frame.",
         canLock: false,
         areaPct,
       };
@@ -419,8 +419,8 @@ export default function WorkpieceScanPage() {
     if (!parallelOk) {
       return {
         status: "tilted" as const,
-        label: "TILTED — HOLD PHONE PARALLEL",
-        detail: "Hold phone flat above the board to remove perspective skew.",
+        label: "HOLD FLAT",
+        detail: "Keep camera parallel above the surface.",
         canLock: false,
         areaPct,
       };
@@ -428,16 +428,16 @@ export default function WorkpieceScanPage() {
     if (edgeConfidence < 75) {
       return {
         status: "low-conf" as const,
-        label: `HOLD STEADY • ${edgeConfidence}%`,
-        detail: "Framing looks good — hold steady for a clean edge lock.",
+        label: `ALIGNING • ${edgeConfidence}%`,
+        detail: "Hold steady to lock edges.",
         canLock: false,
         areaPct,
       };
     }
     return {
       status: "good" as const,
-      label: `GOOD DISTANCE (${areaPct}% FRAME)`,
-      detail: "All 4 corners framed cleanly at ideal working distance.",
+      label: `READY (${areaPct}%)`,
+      detail: "All 4 corners aligned cleanly.",
       canLock: true,
       areaPct,
     };
@@ -502,15 +502,15 @@ export default function WorkpieceScanPage() {
       stableCountRef.current = maxDelta < 4.5 ? stableCountRef.current + 1 : 0;
     }
     lastPolyRef.current = polygonCoords;
-    setAutoCapturePct(Math.min(100, Math.round((stableCountRef.current / 18) * 100)));
-    if (stableCountRef.current >= 18) {
+    setAutoCapturePct(Math.min(100, Math.round((stableCountRef.current / 12) * 100)));
+    if (stableCountRef.current >= 12) {
       const cRect = containerRef.current?.getBoundingClientRect();
       if (cRect) saveThumbnail(cRect.width, cRect.height);
       lockBoundary();
       triggerCaptureFeedback();
       stableCountRef.current = 0;
       setAutoCapturePct(0);
-      setScanMessage("Auto-captured! Review perspective crop below.");
+      setScanMessage("Scan locked! Tap 3D AR Grains below or Retake.");
       void speak("Board locked.", { interrupt: false });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -542,8 +542,8 @@ export default function WorkpieceScanPage() {
       const snapped = detectOnce();
       const snappedCorners = snapped ? getLatestCorners() : null;
       if (snapped) {
-        setAiEngine("OBB + Region-Growing CV");
-        setScanMessage("Snapped P1–P4 to workpiece contour. Identifying with Hugging Face…");
+        setAiEngine("Smart Edge AI");
+        setScanMessage("Snapped corners — identifying board...");
       }
 
       // Step B: Fast Hugging Face MobileViT + Spectral CV classification on <=224px cropped ROI
@@ -655,7 +655,7 @@ export default function WorkpieceScanPage() {
                 const seg = await segmentPlateBackend(fullBlob, cw, ch);
                 if (seg && seg.confidence >= 48) {
                   setCornersFromAi(seg.corners, seg.confidence);
-                  setAiEngine(seg.model || "DocAligner + Scene Critic");
+                  setAiEngine("Precision Edge AI");
                   const detMat = await detectBoardHF(fullBlob, cropBlob ?? fullBlob);
                   if (typeof window !== "undefined" && detMat?.materialId) {
                     localStorage.setItem("harmonix_hf_material", detMat.materialId);
@@ -713,9 +713,9 @@ export default function WorkpieceScanPage() {
                       setCalWidthMm("53.4");
                     }
                   }
-                  setAiEngine(`Hugging Face · ${det.model.split("/").pop()}`);
+                  setAiEngine("Board Vision AI");
                   setScanMessage(
-                    `Hugging Face verified "${det.label}" (${Math.round(det.score * 100)}% confidence).`
+                    `Detected "${det.label}" (${Math.round(det.score * 100)}%)`
                   );
                   void speak("I found your board.", { interrupt: false });
                   setTimeout(() => setScanMessage(null), 4000);
@@ -726,21 +726,19 @@ export default function WorkpieceScanPage() {
           }
         }
       }
-      setAiEngine("OBB + Region-Growing CV");
+      setAiEngine("Smart Edge AI");
 
       if (!snapped) {
         const found = detectOnce();
         if (found) {
-          setScanMessage("OBB region-growing CV snapped P1–P4 to workpiece.");
+          setScanMessage("Corners locked cleanly.");
         } else if (!cameraActive && !uploadedImageUrl) {
-          setScanMessage("No camera/photo yet — click SAMPLE or PHOTO below.");
+          setScanMessage("Tap Sample or upload a photo to begin.");
         } else {
-          setScanMessage(
-            "No physical board or object detected in view — hold your workpiece clearly inside the frame away from walls."
-          );
+          setScanMessage("Place workpiece clearly inside frame.");
         }
       } else {
-        setScanMessage("Workpiece contour snapped (on-device CV).");
+        setScanMessage("Edges locked.");
       }
       setTimeout(() => setScanMessage(null), 3500);
     } finally {
@@ -805,7 +803,7 @@ export default function WorkpieceScanPage() {
         const file = new File([blob], "sample-pcb.png", { type: "image/png" });
         setAiConfirmed(true);
         processImageFile(file);
-        setScanMessage("Sample FR4 PCB loaded — Sobel CV extracted P1–P4 automatically.");
+        setScanMessage("Sample board loaded — corners locked.");
         setTimeout(() => setScanMessage(null), 3500);
       }
     }, "image/png");
@@ -1200,10 +1198,10 @@ export default function WorkpieceScanPage() {
             <div className="flex items-center gap-2 min-w-0">
               <span className="inline-block w-2 h-2 rounded-full bg-sky-500 dark:bg-[#0EB29A] animate-pulse shrink-0" />
               <span className="font-semibold text-slate-700 dark:text-[#F5FDFF] truncate">
-                AI Pipeline:{" "}
+                AI:{" "}
                 <span className="text-sky-700 dark:text-[#0EB29A]">
                   {onnxProgress.pct !== null
-                    ? `${onnxProgress.label || "Loading AI"} (${onnxProgress.pct}%)`
+                    ? `Loading AI (${onnxProgress.pct}%)`
                     : aiEngine}
                 </span>
               </span>
@@ -1506,7 +1504,7 @@ export default function WorkpieceScanPage() {
         <ChamferedCard className="p-3.5 space-y-2">
           <div className="text-xs font-mono text-slate-600 dark:text-[#8C999A] uppercase tracking-wider flex items-center justify-between font-semibold">
             <span>EDGE VECTOR COORDINATES</span>
-            <span className="text-sky-600 dark:text-[#0EB29A]">SOBEL QUAD FIT</span>
+            <span className="text-sky-600 dark:text-[#0EB29A]">PRECISION CORNERS</span>
           </div>
 
           <div className="grid grid-cols-2 gap-2 text-xs font-mono pt-1">

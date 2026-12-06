@@ -149,10 +149,11 @@ export default function SurfaceProfilePage() {
       : "fr4";
   });
   const [thumbUrl, setThumbUrl] = useState<string | null>(null);
-  const [aiTag, setAiTag] = useState<string>("ANALYSING");
+  const [aiTag, setAiTag] = useState<string>("IDENTIFYING");
   const [aiConf, setAiConf] = useState<number>(92);
   const [aiReady, setAiReady] = useState<boolean>(false);
-  const [dimSummary, setDimSummary] = useState<string>("Uncalibrated · Aspect 1.00:1");
+  const [userOverrode, setUserOverrode] = useState<boolean>(false);
+  const [dimSummary, setDimSummary] = useState<string>("Aspect 1.00:1");
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -180,19 +181,19 @@ export default function SurfaceProfilePage() {
     };
 
     if (hfLabel && /esp32|arduino|uno|pcb|fr-4/i.test(hfLabel)) {
-      applyGuess("fr4", `VISION: ${hfLabel.toUpperCase()}`, 95);
+      applyGuess("fr4", `Detected: ${hfLabel}`, 95);
       return;
     }
 
     if (!thumb) {
       if (hfLabel && /smartphone|cell phone|phone|polymer|acrylic/i.test(hfLabel)) {
-        applyGuess("acrylic", `VISION: ${hfLabel.toUpperCase()}`, 94);
+        applyGuess("acrylic", `Detected: ${hfLabel}`, 94);
         return;
       }
       if (hf && (hf === "fr4" || hf === "al6061" || hf === "steel" || hf === "acrylic")) {
-        applyGuess(hf, `VISION: ${(hfLabel ?? hf).toUpperCase()}`, 90);
+        applyGuess(hf, `Detected: ${hfLabel ?? hf}`, 90);
       } else {
-        applyGuess("fr4", "DEFAULT PROFILE: FR-4", 84);
+        applyGuess("fr4", "Standard PCB", 84);
       }
       return;
     }
@@ -205,25 +206,25 @@ export default function SurfaceProfilePage() {
       c.height = S;
       const ctx = c.getContext("2d");
       if (!ctx) {
-        applyGuess("fr4", "DEFAULT PROFILE: FR-4", 84);
+        applyGuess("fr4", "Standard PCB", 84);
         return;
       }
       ctx.drawImage(img, 0, 0, S, S);
       const pxData = ctx.getImageData(0, 0, S, S).data;
       const pcbSig = classifyPcbSignatureFromPixels(pxData, S);
       if (pcbSig && pcbSig.materialId === "fr4") {
-        applyGuess("fr4", pcbSig.label.toUpperCase(), Math.round(pcbSig.score * 100));
+        applyGuess("fr4", `Detected: ${pcbSig.label}`, Math.round(pcbSig.score * 100));
         return;
       }
       if (hfLabel && /smartphone|cell phone|phone|polymer|acrylic/i.test(hfLabel)) {
-        applyGuess("acrylic", `VISION: ${hfLabel.toUpperCase()}`, 94);
+        applyGuess("acrylic", `Detected: ${hfLabel}`, 94);
         return;
       }
       const feats = extract12OpticalFeatures(ctx, S);
       const res = await classifyMaterialVision(feats);
-      applyGuess(res.materialId, "MaterialVisionNet-32k Match", Math.round(res.confidence));
+      applyGuess(res.materialId, "Auto-Matched Profile", Math.round(res.confidence));
     };
-    img.onerror = () => applyGuess("fr4", "DEFAULT PROFILE: FR-4", 84);
+    img.onerror = () => applyGuess("fr4", "Standard PCB", 84);
     img.src = thumb;
   }, []);
 
@@ -247,7 +248,12 @@ export default function SurfaceProfilePage() {
     router.push("/viewport");
   };
 
-  useAutoAdvance(aiReady, 2200, () => handleConfirm());
+  useAutoAdvance(aiReady && !userOverrode, 1600, () => handleConfirm());
+  useEffect(() => {
+    if (!aiReady || userOverrode || aiConf < 88) return;
+    const t = setTimeout(() => router.push("/viewport"), 1800);
+    return () => clearTimeout(t);
+  }, [aiReady, userOverrode, aiConf, router]);
 
   return (
     <div className="min-h-screen flex flex-col pb-24 bg-slate-50 dark:bg-[#0D191C]">
@@ -292,7 +298,10 @@ export default function SurfaceProfilePage() {
                 key={opt.id}
                 label={opt.profile.name}
                 isSelected={isSelected}
-                onChange={() => setSelectedId(opt.id)}
+                onChange={() => {
+                  setUserOverrode(true);
+                  setSelectedId(opt.id);
+                }}
                 elevation={isSelected ? "low" : "none"}
                 padding={3}
                 width="100%"
@@ -355,6 +364,12 @@ export default function SurfaceProfilePage() {
             <div className="font-bold">±{selectedProfile.defaultTolerances.maxSquarenessDeg}°</div>
           </div>
         </div>
+
+        {aiReady && !userOverrode && aiConf >= 88 && (
+          <div className="px-3 py-1.5 rounded-xl bg-sky-50 dark:bg-[#15282C] border border-sky-200 dark:border-[#0EB29A]/40 text-[11px] font-medium text-sky-800 dark:text-[#0EB29A] text-center">
+            Auto-matched profile · Opening 3D AR… (tap any card to change)
+          </div>
+        )}
 
         <div className="pt-1 mt-auto grid grid-cols-2 gap-2.5">
           <HudButton

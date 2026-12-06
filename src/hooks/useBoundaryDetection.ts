@@ -157,7 +157,7 @@ export function detectQuadFromSource(
       const b = data[idx + 2];
       const yLum = 0.299 * r + 0.587 * g + 0.114 * b;
       gray[i] = yLum;
-      if (y < 5 || y >= procH - 5 || x < 5 || x >= procW - 5) {
+      if (!rawSkinMask[i] && (y < 5 || y >= procH - 5 || x < 5 || x >= procW - 5)) {
         bgR += r;
         bgG += g;
         bgB += b;
@@ -358,6 +358,102 @@ export function detectQuadFromSource(
     return mag[iy * procW + ix];
   };
 
+  /** Tight +-5px perspective side-line polisher using edge Sobel peak + exterior/interior contrast. */
+  const refineQuadToEdges = (
+    inQuad: { x: number; y: number }[],
+    searchRadius = 5,
+    maxCornerShift = 7.5
+  ): { x: number; y: number }[] => {
+    const out = inQuad.map((p) => ({ x: p.x, y: p.y }));
+    const cx0 = (out[0].x + out[1].x + out[2].x + out[3].x) * 0.25;
+    const cy0 = (out[0].y + out[1].y + out[2].y + out[3].y) * 0.25;
+    const polishLines: { a: number; b: number; c: number }[] = [];
+
+    for (let side = 0; side < 4; side++) {
+      const pA = out[side];
+      const pB = out[(side + 1) % 4];
+      const sLen = Math.hypot(pB.x - pA.x, pB.y - pA.y) || 1;
+      let nx = -(pB.y - pA.y) / sLen;
+      let ny = (pB.x - pA.x) / sLen;
+      if (((pA.x + pB.x) * 0.5 - cx0) * nx + ((pA.y + pB.y) * 0.5 - cy0) * ny < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+      const pts: { x: number; y: number; w: number }[] = [];
+      for (let s = 0; s < 14; s++) {
+        const t = 0.1 + (s / 13) * 0.8;
+        const bx = pA.x + (pB.x - pA.x) * t;
+        const by = pA.y + (pB.y - pA.y) * t;
+        let bestD = 0;
+        let bestM = 0;
+        for (let d = -searchRadius; d <= searchRadius; d++) {
+          const sx = Math.max(0, Math.min(procW - 1, Math.round(bx + nx * d)));
+          const sy = Math.max(0, Math.min(procH - 1, Math.round(by + ny * d)));
+          if (skinMask[sy * procW + sx]) continue;
+          const ix = Math.max(0, Math.min(procW - 1, Math.round(bx + nx * (d - 2))));
+          const iy = Math.max(0, Math.min(procH - 1, Math.round(by + ny * (d - 2))));
+          const ox = Math.max(0, Math.min(procW - 1, Math.round(bx + nx * (d + 3))));
+          const oy = Math.max(0, Math.min(procH - 1, Math.round(by + ny * (d + 3))));
+          const ii = iy * procW + ix;
+          const oi = oy * procW + ox;
+          const stepStep =
+            Math.abs(blurR[ii] - blurR[oi]) +
+            Math.abs(blurG[ii] - blurG[oi]) +
+            Math.abs(blurB[ii] - blurB[oi]);
+          const bgIn =
+            Math.abs(blurR[ii] - bgR) + Math.abs(blurG[ii] - bgG) + Math.abs(blurB[ii] - bgB);
+          const bgOut =
+            Math.abs(blurR[oi] - bgR) + Math.abs(blurG[oi] - bgG) + Math.abs(blurB[oi] - bgB);
+          if (stepStep < 16 && bgIn <= bgOut + 8) continue;
+
+          const cm =
+            Math.min(sampleMag(bx + nx * d, by + ny * d), edgeBarrier * 3.5) *
+            (1 - 0.03 * Math.abs(d));
+          if (cm > bestM) {
+            bestM = cm;
+            bestD = d;
+          }
+        }
+        if (bestM >= meanMag * 1.1) {
+          pts.push({ x: bx + nx * bestD, y: by + ny * bestD, w: bestM });
+        }
+      }
+      if (pts.length < 5) return out;
+
+      let wSum = 0, mx = 0, my = 0;
+      for (const ep of pts) { wSum += ep.w; mx += ep.x * ep.w; my += ep.y * ep.w; }
+      mx /= wSum; my /= wSum;
+      let sxx = 0, syy = 0, sxy = 0;
+      for (const ep of pts) {
+        const dx = ep.x - mx, dy = ep.y - my;
+        sxx += dx * dx * ep.w; syy += dy * dy * ep.w; sxy += dx * dy * ep.w;
+      }
+      const th = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+      const la = -Math.sin(th), lb = Math.cos(th);
+      polishLines.push({ a: la, b: lb, c: la * mx + lb * my });
+    }
+
+    if (polishLines.length === 4) {
+      const ref: { x: number; y: number }[] = [];
+      let refValid = true;
+      for (let i = 0; i < 4; i++) {
+        const l1 = polishLines[(i + 3) % 4];
+        const l2 = polishLines[i];
+        const det = l1.a * l2.b - l2.a * l1.b;
+        if (Math.abs(det) < 0.25) { refValid = false; break; }
+        const ix = (l1.c * l2.b - l2.c * l1.b) / det;
+        const iy = (l1.a * l2.c - l2.a * l1.c) / det;
+        if (Math.hypot(ix - out[i].x, iy - out[i].y) > maxCornerShift) {
+          refValid = false;
+          break;
+        }
+        ref.push({ x: Math.max(3, Math.min(procW - 4, ix)), y: Math.max(3, Math.min(procH - 4, iy)) });
+      }
+      if (refValid && ref.length === 4) return ref;
+    }
+    return out;
+  };
+
   for (const [sx, sy] of seedCoords) {
     if (sx < roiX0 || sx > roiX1 || sy < roiY0 || sy > roiY1) continue;
     if (sx < margin || sx >= procW - margin || sy < margin || sy >= procH - margin) continue;
@@ -519,7 +615,7 @@ export function detectQuadFromSource(
     if (obbBoxArea > total * 0.56) continue;
 
     const obbFillRatio = areaCount / obbBoxArea;
-    if (obbFillRatio < 0.52) continue;
+    if (obbFillRatio < 0.45) continue;
 
     // Interior texture homogeneity check: reject noisy shirts/walls/hair (high RGB std dev)
     let sumRReg = 0, sumGReg = 0, sumBReg = 0;
@@ -544,7 +640,7 @@ export function detectQuadFromSource(
       varSum += dr * dr + dg * dg + db * db;
     }
     const colorStd = Math.sqrt(varSum / Math.max(1, 3 * statCount));
-    if (colorStd > 62) continue;
+    if (colorStd > 86) continue;
 
     // 4-Side Directional Caliper Projection with 1D Quadratic Subpixel Refinement
     // Rejects any outward snap whose interior strip differs sharply from the region's core color (e.g. bright wall gap)
@@ -658,94 +754,13 @@ export function detectQuadFromSource(
       y: Math.max(3, Math.min(procH - 4, centroidY + u * optSin + v * optCos)),
     });
 
-    const rawQuad = [
+    let rawQuad = [
       backProject(u0Snap, v0Snap),
       backProject(u1Snap, v0Snap),
       backProject(u1Snap, v1Snap),
       backProject(u0Snap, v1Snap),
     ];
-
-    // Tight +-3px Perspective Line-Polish: refines each side independently along local Sobel peaks
-    // (ignoring skin pixels and requiring core color just inside) so foreshortened corners snap tightly.
-    const qCx0 = (rawQuad[0].x + rawQuad[1].x + rawQuad[2].x + rawQuad[3].x) * 0.25;
-    const qCy0 = (rawQuad[0].y + rawQuad[1].y + rawQuad[2].y + rawQuad[3].y) * 0.25;
-    const polishLines: { a: number; b: number; c: number }[] = [];
-    let polishOk = true;
-    for (let side = 0; side < 4; side++) {
-      const pA = rawQuad[side];
-      const pB = rawQuad[(side + 1) % 4];
-      const sLen = Math.hypot(pB.x - pA.x, pB.y - pA.y) || 1;
-      let nx = -(pB.y - pA.y) / sLen;
-      let ny = (pB.x - pA.x) / sLen;
-      if (((pA.x + pB.x) * 0.5 - qCx0) * nx + ((pA.y + pB.y) * 0.5 - qCy0) * ny < 0) {
-        nx = -nx;
-        ny = -ny;
-      }
-      const pts: { x: number; y: number; w: number }[] = [];
-      for (let s = 0; s < 12; s++) {
-        const t = 0.14 + (s / 11) * 0.72;
-        const bx = pA.x + (pB.x - pA.x) * t;
-        const by = pA.y + (pB.y - pA.y) * t;
-        let bestD = 0;
-        let bestM = 0;
-        for (let d = -3; d <= 3; d++) {
-          const sx = Math.max(0, Math.min(procW - 1, Math.round(bx + nx * d)));
-          const sy = Math.max(0, Math.min(procH - 1, Math.round(by + ny * d)));
-          if (skinMask[sy * procW + sx]) continue;
-          const ix = Math.max(0, Math.min(procW - 1, Math.round(bx + nx * (d - 2))));
-          const iy = Math.max(0, Math.min(procH - 1, Math.round(by + ny * (d - 2))));
-          const ii = iy * procW + ix;
-          if (
-            Math.abs(blurR[ii] - meanRReg) +
-              Math.abs(blurG[ii] - meanGReg) +
-              Math.abs(blurB[ii] - meanBReg) >=
-            75
-          ) {
-            continue;
-          }
-          const cm = Math.min(sampleMag(bx + nx * d, by + ny * d), edgeBarrier * 3.5) * (1 - 0.04 * Math.abs(d));
-          if (cm > bestM) {
-            bestM = cm;
-            bestD = d;
-          }
-        }
-        if (bestM >= meanMag * 1.15) {
-          pts.push({ x: bx + nx * bestD, y: by + ny * bestD, w: bestM });
-        }
-      }
-      if (pts.length < 5) {
-        polishOk = false;
-        break;
-      }
-      let wSum = 0, mx = 0, my = 0;
-      for (const ep of pts) { wSum += ep.w; mx += ep.x * ep.w; my += ep.y * ep.w; }
-      mx /= wSum; my /= wSum;
-      let sxx = 0, syy = 0, sxy = 0;
-      for (const ep of pts) {
-        const dx = ep.x - mx, dy = ep.y - my;
-        sxx += dx * dx * ep.w; syy += dy * dy * ep.w; sxy += dx * dy * ep.w;
-      }
-      const th = 0.5 * Math.atan2(2 * sxy, sxx - syy);
-      const la = -Math.sin(th), lb = Math.cos(th);
-      polishLines.push({ a: la, b: lb, c: la * mx + lb * my });
-    }
-    if (polishOk && polishLines.length === 4) {
-      const ref: { x: number; y: number }[] = [];
-      let refValid = true;
-      for (let i = 0; i < 4; i++) {
-        const l1 = polishLines[(i + 3) % 4];
-        const l2 = polishLines[i];
-        const det = l1.a * l2.b - l2.a * l1.b;
-        if (Math.abs(det) < 0.25) { refValid = false; break; }
-        const ix = (l1.c * l2.b - l2.c * l1.b) / det;
-        const iy = (l1.a * l2.c - l2.a * l1.c) / det;
-        if (Math.hypot(ix - rawQuad[i].x, iy - rawQuad[i].y) > 4.5) { refValid = false; break; }
-        ref.push({ x: Math.max(3, Math.min(procW - 4, ix)), y: Math.max(3, Math.min(procH - 4, iy)) });
-      }
-      if (refValid && ref.length === 4) {
-        for (let i = 0; i < 4; i++) rawQuad[i] = ref[i];
-      }
-    }
+    rawQuad = refineQuadToEdges(rawQuad, 5, 7.5);
 
     // Check interior skin fraction across core of reconstructed quad (ignore 12% edge rim where fingers hold)
     let interiorSkinHits = 0;
@@ -1006,7 +1021,7 @@ export function detectQuadFromSource(
         }
       }
 
-      if (bestComp.length >= total * 0.035 && bestComp.length <= total * 0.62) {
+      if (bestComp.length >= total * 0.025 && bestComp.length <= total * 0.62) {
         let sxSum = 0, sySum = 0;
         for (const idx of bestComp) {
           const px = idx % procW;
@@ -1064,8 +1079,9 @@ export function detectQuadFromSource(
             x: Math.max(3, Math.min(procW - 4, cx + u * cos - v * sin)),
             y: Math.max(3, Math.min(procH - 4, cy + u * sin + v * cos)),
           });
-          const q = [proj(u0, v0), proj(u1, v0), proj(u1, v1), proj(u0, v1)];
-          const fbFloor = Math.max(36, meanMag * 1.4);
+          const rawFb = [proj(u0, v0), proj(u1, v0), proj(u1, v1), proj(u0, v1)];
+          const q = refineQuadToEdges(rawFb, 5, 7.5);
+          const fbFloor = Math.max(34, meanMag * 1.35);
           let fbHits = 0;
           let fbMinSide = 1;
           for (let side = 0; side < 4; side++) {

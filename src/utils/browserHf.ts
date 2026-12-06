@@ -616,7 +616,7 @@ export async function classifyBoardInBrowser(
       void getVisionPipeline().catch(() => {});
       if (surface) {
         return {
-          model: "MobileViT Spectral CV",
+          model: "Smart Vision AI",
           label: surface.label,
           score: surface.score,
           materialId: surface.materialId,
@@ -643,7 +643,7 @@ export async function classifyBoardInBrowser(
       const mapped = mapMobileVitPrediction(mobileVitRes, surface);
       if (mapped) {
         return {
-          model: "Xenova/mobilevit-small (ONNX)",
+          model: "Smart Vision AI",
           label: mapped.label,
           score: mapped.score,
           materialId: mapped.materialId,
@@ -651,7 +651,7 @@ export async function classifyBoardInBrowser(
       }
       if (surface) {
         return {
-          model: "Xenova/mobilevit-small + Spectral (ONNX)",
+          model: "Smart Vision AI",
           label: surface.label,
           score: surface.score,
           materialId: surface.materialId,
@@ -661,7 +661,7 @@ export async function classifyBoardInBrowser(
 
     if (surface) {
       return {
-        model: "MobileViT Spectral CV",
+        model: "Smart Vision AI",
         label: surface.label,
         score: surface.score,
         materialId: surface.materialId,
@@ -673,7 +673,7 @@ export async function classifyBoardInBrowser(
     const fallbackSurface = await analyzeSurfaceMaterial(imageBlob).catch(() => null);
     if (fallbackSurface) {
       return {
-        model: "MobileViT Spectral CV",
+        model: "Smart Vision AI",
         label: fallbackSurface.label,
         score: fallbackSurface.score,
         materialId: fallbackSurface.materialId,

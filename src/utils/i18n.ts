@@ -143,9 +143,9 @@ const I18N: Record<LangCode, UiCopy> = {
       },
       "/inspect": {
         title: "Defect Inspection",
-        tip: "OpenCV CIE-LAB & morphology scan",
-        hint: "Inspecting scratches, cracks, pits, stains & glare",
-        voice: "Inspecting surface uniformity and optical defects with OpenCV.",
+        tip: "Surface quality & defect check",
+        hint: "Checking scratches, cracks, pits, stains & glare",
+        voice: "Checking surface uniformity and defects automatically.",
       },
       "/tuner": {
         title: "Vibration Check",

@@ -190,9 +190,9 @@ export default function ChladniViewportPage() {
     qFactor?: number;
   }>({
     status: "awaiting",
-    message:
-      "No tap required: AI checks camera Eulerian motion + OpenCV surface response before proceeding.",
+    message: "AI verifies live workpiece & Chladni grain response automatically.",
   });
+  const autoCheckedRef = useRef<boolean>(false);
 
   /**
    * Contactless Zero-Tap Verification:
@@ -204,7 +204,7 @@ export default function ChladniViewportPage() {
     setIsListeningTap(true);
     setResponseGate({
       status: "checking",
-      message: "Running contactless Eulerian camera vibrometry + OpenCV Chladni response scan (~0.8s)...",
+      message: "Checking workpiece stability & Chladni grain response...",
     });
 
     try {
@@ -255,7 +255,7 @@ export default function ChladniViewportPage() {
             setIsListeningTap(false);
             return;
           }
-          evmNote = `EVM Δ ${evm.evmActivity} @ ${evm.dominantOscHz} Hz · Contrast ${evm.spatialContrast}`;
+          evmNote = `Steady lock (${evm.dominantOscHz} Hz micro-motion)`;
 
           // Capture crisp high-res frame for OpenCV defect coupling
           const hiCanvas = document.createElement("canvas");
@@ -348,8 +348,10 @@ export default function ChladniViewportPage() {
       scatterSandGrains();
 
       const defectCount = cvRes?.summary.total_defects ?? 0;
-      const uniformTxt = cvRes ? `Uniformity ${cvRes.uniformity.uniformity_pct.toFixed(1)}% · ${defectCount} defect zone(s) coupled` : "Target locked";
-      const summary = `Contactless AI Response Verified (No Tap): ${evmNote ? `${evmNote} · ` : ""}${uniformTxt}.`;
+      const uniformTxt = cvRes
+        ? `${cvRes.uniformity.uniformity_pct.toFixed(0)}% uniform · ${defectCount} surface zone(s)`
+        : "Target locked";
+      const summary = `Verified ✓ ${evmNote ? `${evmNote} · ` : ""}${uniformTxt}`;
       setResponseGate({ status: "verified", message: summary });
       setAiMessage(summary);
 
@@ -372,7 +374,7 @@ export default function ChladniViewportPage() {
     setIsListeningTap(true);
     setResponseGate({
       status: "checking",
-      message: "Emitting contactless 350→1800 Hz acoustic chirp (no tap needed) & measuring response...",
+      message: "Playing 350→1800 Hz sweep & checking acoustic return...",
     });
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -440,19 +442,19 @@ export default function ChladniViewportPage() {
         localStorage.setItem("harmonix_freq_source", "measured");
         localStorage.setItem("harmonix_chladni_verified", "true");
         scatterSandGrains();
-        const msg = `Contactless Chirp Verified: ${hz} Hz sweep response captured (no physical tap).`;
+        const msg = `Audio Sweep Verified (${hz} Hz)`;
         setResponseGate({ status: "verified", message: msg, peakHz: hz });
         setAiMessage(msg);
       } else {
         setResponseGate({
           status: "rejected",
-          message: "No acoustic chirp return detected (speaker/mic muted). Use 'Verify AI Response (No Tap)' optical mode.",
+          message: "No audio return detected — use Verify Response (optical mode).",
         });
       }
     } catch {
       setResponseGate({
         status: "rejected",
-        message: "Microphone permission unavailable — use 'Verify AI Response (No Tap)' optical EVM verification.",
+        message: "Microphone unavailable — use Verify Response (optical mode).",
       });
     } finally {
       setIsListeningTap(false);
@@ -708,6 +710,25 @@ export default function ChladniViewportPage() {
     void speak(`Exciting pattern ${target.indices} at ${solvedHz} hertz.`, { interrupt: false });
     setTimeout(() => setIsSolving(false), 750);
   }, [isSolving, loaded, material, thicknessMm, plateGeo, activeMode.m, activeMode.n, scatterSandGrains]);
+
+  // Automatically run zero-tap response verification once target & Chladni grains settle
+  useEffect(() => {
+    if (
+      !loaded ||
+      guideOpen ||
+      autoCheckedRef.current ||
+      responseGate.status !== "awaiting" ||
+      (!arTargetVisible && !scanThumbUrl)
+    ) {
+      return;
+    }
+    autoCheckedRef.current = true;
+    const t = setTimeout(() => {
+      void verifyContactlessResponse();
+    }, 1100);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, guideOpen, arTargetVisible, scanThumbUrl, responseGate.status]);
 
   useAutoAdvance(
     loaded && !guideOpen && arTargetVisible && responseGate.status === "verified",
@@ -1637,7 +1658,7 @@ export default function ChladniViewportPage() {
               ) : (
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
               )}
-              <span className="text-xs font-extrabold">AI Chladni Response Gate</span>
+              <span className="text-xs font-extrabold">Chladni Response Check</span>
             </div>
             <HudBadge
               variant={
@@ -1670,10 +1691,10 @@ export default function ChladniViewportPage() {
               <Eye className="w-3.5 h-3.5" />
               <span>
                 {isListeningTap
-                  ? "Scanning EVM + OpenCV..."
+                  ? "Checking..."
                   : responseGate.status === "verified"
-                  ? "Re-Verify (No Tap)"
-                  : "Verify AI Response (No Tap)"}
+                  ? "Re-Verify"
+                  : "Verify Response"}
               </span>
             </HudButton>
             <HudButton
@@ -1682,10 +1703,10 @@ export default function ChladniViewportPage() {
               disabled={isListeningTap}
               onClick={() => void verifySpeakerChirpResponse()}
               className="text-xs"
-              title="Non-contact acoustic speaker chirp sweep"
+              title="Non-contact audio sweep check"
             >
               <Radio className="w-3.5 h-3.5" />
-              <span>Chirp (No Tap)</span>
+              <span>Audio Sweep</span>
             </HudButton>
             <HudButton
               size="sm"
@@ -1701,7 +1722,7 @@ export default function ChladniViewportPage() {
           </div>
         </ChamferedCard>
 
-        {/* Theoretical Solver + Acoustic Sweep CTA */}
+        {/* Grain Simulation CTA */}
         <HudButton
           variant="primary"
           size="lg"
@@ -1711,7 +1732,7 @@ export default function ChladniViewportPage() {
           className="flex items-center justify-center gap-2"
         >
           <Sparkles className="w-5 h-5" />
-          <span>Run Live Vibration</span>
+          <span>Simulate Grains</span>
         </HudButton>
 
         {/* Advanced manual slider */}
@@ -1720,7 +1741,7 @@ export default function ChladniViewportPage() {
           className="flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-[#8C999A]"
         >
           <SlidersHorizontal className="w-3.5 h-3.5" />
-          {showFineTune ? "Hide manual control" : "Manual frequency sweep (optional)"}
+          {showFineTune ? "Hide Frequency Slider" : "Adjust Frequency"}
         </button>
 
         {showFineTune && (
@@ -2071,8 +2092,8 @@ export default function ChladniViewportPage() {
           >
             <span>
               {arStyle === "sand" && responseGate.status !== "verified"
-                ? "Verify AI Response (No Tap) & Continue"
-                : "Verified ✓ Next: Metrology & Defect Scan"}
+                ? "Verify & Continue"
+                : "Verified ✓ Next: Dimensions & Defects"}
             </span>
             <ArrowRight className="w-4 h-4" />
           </HudButton>

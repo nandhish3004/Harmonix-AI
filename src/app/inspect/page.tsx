@@ -220,7 +220,7 @@ export default function InspectPage() {
         subtitle={
           result
             ? `${result.summary.verdict} · ${result.summary.total_defects} defect(s) · ${result.uniformity.uniformity_pct.toFixed(1)}% uniform`
-            : "Running OpenCV CIE-LAB & morphology scan..."
+            : "Scanning surface & defects..."
         }
         backHref="/measure"
       />
@@ -265,7 +265,7 @@ export default function InspectPage() {
               <div>
                 <div className="text-sm font-bold">
                   {running
-                    ? "Analyzing Surface Morphology..."
+                    ? "Scanning Surface..."
                     : `Inspection ${result?.summary.verdict ?? "COMPLETE"}`}
                 </div>
                 <div className="text-[11px] font-mono opacity-80">
@@ -520,7 +520,7 @@ export default function InspectPage() {
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Sun className="w-4 h-4 text-sky-600 dark:text-[#0EB29A]" />
-                <h2 className="text-sm font-bold">CIE-LAB Color Uniformity & Glare</h2>
+                <h2 className="text-sm font-bold">Color Uniformity &amp; Glare</h2>
               </div>
               <div className="flex items-center gap-1.5 text-[11px] font-mono">
                 <span

@@ -29,8 +29,13 @@ export default function SetupCalibrationPage() {
   const [aiHealth, setAiHealth] = useState<AiHealth>({ status: "offline", hfConfigured: false });
   const { start: startAutopilot } = useAutopilot();
 
-  // Only auto-advance if camera optics genuinely passed
-  useAutoAdvance(!isCalibrating && cameraStatus === "passed", 2200);
+  // Auto-advance smoothly once camera optics are verified (no extra tap needed)
+  useAutoAdvance(!isCalibrating && cameraStatus === "passed", 1200);
+  useEffect(() => {
+    if (isCalibrating || cameraStatus !== "passed") return;
+    const t = setTimeout(() => router.push("/scan"), 1400);
+    return () => clearTimeout(t);
+  }, [isCalibrating, cameraStatus, router]);
 
   const camStreamRef = useRef<MediaStream | null>(null);
 
@@ -166,7 +171,7 @@ export default function SetupCalibrationPage() {
 
           <div className="flex items-center gap-2 text-xs font-mono text-emerald-700 dark:text-[#4ADE80] pt-1">
             <ShieldCheck className="w-4 h-4 shrink-0" />
-            <span>OpenCV Edge Lock · Metrology · Surface Defect Scan Ready</span>
+            <span>Edge Lock · Material AI · Quality Check Ready</span>
           </div>
         </ChamferedCard>
 

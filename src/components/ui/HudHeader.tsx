@@ -42,7 +42,7 @@ const FRIENDLY: Record<number, { Icon: React.ElementType; title: string; tip: st
   3: { Icon: Layers, title: "Material Check", tip: "AI material & profile match" },
   4: { Icon: Eye, title: "3D AR Grains", tip: "Live Chladni overlay" },
   5: { Icon: Ruler, title: "Dimensional Metrology", tip: "Scale, angles & tolerances" },
-  6: { Icon: Sparkles, title: "Defect Inspection", tip: "OpenCV CIE-LAB & morphology scan" },
+  6: { Icon: Sparkles, title: "Defect Inspection", tip: "Surface quality & defect check" },
   7: { Icon: Activity, title: "Vibration Check", tip: "Support & load" },
   8: { Icon: Grid3X3, title: "Chladni Modes", tip: "Eigenmodes & grains" },
   9: { Icon: ShieldCheck, title: "Part Safety", tip: "Safe placement" },
