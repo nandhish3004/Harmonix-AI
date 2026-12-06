@@ -466,44 +466,55 @@ export default function VisualInspectionReportPage() {
         )}
 
         {/* Verdict Hero Banner */}
-        <div
-          className={`rounded-3xl p-4 text-white shadow-lg print:shadow-none print:border print:border-slate-300 ${
-            isLoadingReport
-              ? "bg-gradient-to-br from-slate-700 to-slate-800 shadow-slate-500/20 print:bg-slate-100 print:text-slate-900"
-              : verdictPass
-                ? "bg-gradient-to-br from-emerald-500 to-teal-600 shadow-emerald-400/25 print:bg-emerald-50 print:text-emerald-950"
-                : "bg-gradient-to-br from-red-600 to-rose-700 shadow-red-400/25 print:bg-red-50 print:text-red-950"
-          }`}
+        <ChamferedCard
+          variant={isLoadingReport ? "default" : verdictPass ? "safe" : "danger"}
+          className="p-4 print:bg-slate-50 print:text-slate-900 print:border-slate-300"
         >
           <div className="flex items-start justify-between gap-3">
             <div>
-              <div className="text-[10px] font-mono uppercase opacity-85">
+              <div className="text-[10px] font-mono uppercase text-slate-600 dark:text-[#8C999A]">
                 {certId} · {generatedAt}
               </div>
-              <div className="text-xl font-extrabold flex items-center gap-2 mt-1">
+              <div
+                className={`text-xl font-extrabold flex items-center gap-2 mt-1 ${
+                  isLoadingReport
+                    ? "text-slate-900 dark:text-[#F5FDFF]"
+                    : verdictPass
+                      ? "text-emerald-700 dark:text-[#4ADE80]"
+                      : "text-red-700 dark:text-[#FF4444]"
+                }`}
+              >
                 {isLoadingReport ? (
-                  <ScanLine className="w-6 h-6 animate-pulse" />
+                  <ScanLine className="w-6 h-6 animate-pulse shrink-0" />
                 ) : verdictPass ? (
-                  <CheckCircle2 className="w-6 h-6" />
+                  <CheckCircle2 className="w-6 h-6 shrink-0" />
                 ) : (
-                  <AlertTriangle className="w-6 h-6" />
+                  <AlertTriangle className="w-6 h-6 shrink-0" />
                 )}
                 <span>
                   VERDICT: {isLoadingReport ? "ANALYZING..." : inspection.summary.verdict}
                 </span>
               </div>
-              <div className="text-xs opacity-90 mt-1">
+              <div className="text-xs text-slate-700 dark:text-[#B5C4BE] mt-1">
                 {isLoadingReport ? "Computing surface uniformity and tolerances..." : inspection.engine}
               </div>
             </div>
-            <div className="text-right font-mono">
-              <div className="text-2xl font-black">
+            <div className="text-right font-mono shrink-0">
+              <div
+                className={`text-2xl font-black ${
+                  isLoadingReport
+                    ? "text-slate-900 dark:text-[#F5FDFF]"
+                    : verdictPass
+                      ? "text-emerald-700 dark:text-[#4ADE80]"
+                      : "text-red-700 dark:text-[#FF4444]"
+                }`}
+              >
                 {isLoadingReport ? "—" : inspection.summary.health_score}
               </div>
-              <div className="text-[10px] uppercase opacity-80">Health / 100</div>
+              <div className="text-[10px] uppercase text-slate-600 dark:text-[#8C999A]">Health / 100</div>
             </div>
           </div>
-        </div>
+        </ChamferedCard>
 
         {/* Editable Metadata */}
         <ChamferedCard className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
