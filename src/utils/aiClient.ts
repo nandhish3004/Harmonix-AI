@@ -89,6 +89,9 @@ function materialFromLabel(label: string): BoardDetection["materialId"] {
     return "steel";
   }
   if (
+    l.includes("esp32") ||
+    l.includes("arduino") ||
+    l.includes("uno") ||
     l.includes("circuit") ||
     l.includes("pcb") ||
     l.includes("fr-4") ||
@@ -248,9 +251,14 @@ export async function detectBoardHF(
 
   if (obj && cls) {
     const objMat = materialFromLabel(obj.label);
-    const useObjLabel = objMat !== null && obj.score >= cls.score * 0.85;
+    const clsIsDevBoard =
+      cls.materialId === "fr4" &&
+      (cls.label.includes("ESP32") || cls.label.includes("Arduino") || cls.label.includes("PCB"));
+    const useObjLabel = !clsIsDevBoard && objMat !== null && obj.score >= cls.score * 0.85;
     return {
-      model: "Xenova/yolos-tiny + mobilevit-small (ONNX Ensemble)",
+      model: clsIsDevBoard
+        ? cls.model
+        : "Xenova/yolos-tiny + mobilevit-small (ONNX Ensemble)",
       label: useObjLabel ? obj.label : cls.label,
       score: Math.max(obj.score, cls.score),
       boxNorm: obj.boxNorm,
@@ -259,12 +267,22 @@ export async function detectBoardHF(
   }
 
   if (obj) {
+    const objMat = materialFromLabel(obj.label);
+    if (cls && cls.materialId === "fr4") {
+      return {
+        model: cls.model,
+        label: cls.label,
+        score: cls.score,
+        boxNorm: obj.boxNorm,
+        materialId: "fr4",
+      };
+    }
     return {
       model: obj.model,
       label: obj.label,
       score: obj.score,
       boxNorm: obj.boxNorm,
-      materialId: materialFromLabel(obj.label),
+      materialId: objMat,
     };
   }
 

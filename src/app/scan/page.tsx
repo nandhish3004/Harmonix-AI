@@ -398,11 +398,11 @@ export default function WorkpieceScanPage() {
         areaPct,
       };
     }
-    if (areaRatio < 0.14) {
+    if (areaRatio < 0.045) {
       return {
         status: "too-far" as const,
         label: `TOO FAR (${areaPct}% FRAME) — MOVE CLOSER`,
-        detail: "Move camera closer so the board fills 25%–65% of the view.",
+        detail: "Move camera closer so the board fills at least 5%–65% of the view.",
         canLock: false,
         areaPct,
       };
@@ -656,10 +656,19 @@ export default function WorkpieceScanPage() {
                 if (seg && seg.confidence >= 48) {
                   setCornersFromAi(seg.corners, seg.confidence);
                   setAiEngine(seg.model || "DocAligner + Scene Critic");
-                  const detMat = await detectBoardHF(fullBlob, cropBlob);
+                  const detMat = await detectBoardHF(fullBlob, cropBlob ?? fullBlob);
                   if (typeof window !== "undefined" && detMat?.materialId) {
                     localStorage.setItem("harmonix_hf_material", detMat.materialId);
                     localStorage.setItem("harmonix_hf_material_label", detMat.label);
+                    if (/esp32/i.test(detMat.label) && refPresetId === "uncalibrated") {
+                      setRefPresetId("esp32-devkit");
+                      setCalLengthMm("52");
+                      setCalWidthMm("28");
+                    } else if (/arduino|uno/i.test(detMat.label) && refPresetId === "uncalibrated") {
+                      setRefPresetId("arduino-uno");
+                      setCalLengthMm("68.6");
+                      setCalWidthMm("53.4");
+                    }
                   }
                   if (seg.can_lock === false) {
                     setAiConfirmed(false);
@@ -678,8 +687,8 @@ export default function WorkpieceScanPage() {
                 }
               }
 
-              // 2. Vercel primary path: trust browser Sobel+Otsu OBB (SOBEL QUAD FIT); use MobileViT for material classification
-              const det = await detectBoardHF(fullBlob, snapped ? cropBlob : undefined);
+              // 2. Vercel primary path: trust browser Sobel+Otsu OBB (SOBEL QUAD FIT); run electronics + MobileViT classifier
+              const det = await detectBoardHF(fullBlob, cropBlob ?? fullBlob);
               if (det && (snapped || det.boxNorm || det.box)) {
                 let validObjectFound = snapped;
                 if (!snapped && det.boxNorm) {
@@ -694,6 +703,15 @@ export default function WorkpieceScanPage() {
                   if (typeof window !== "undefined" && det.materialId) {
                     localStorage.setItem("harmonix_hf_material", det.materialId);
                     localStorage.setItem("harmonix_hf_material_label", det.label);
+                    if (/esp32/i.test(det.label) && refPresetId === "uncalibrated") {
+                      setRefPresetId("esp32-devkit");
+                      setCalLengthMm("52");
+                      setCalWidthMm("28");
+                    } else if (/arduino|uno/i.test(det.label) && refPresetId === "uncalibrated") {
+                      setRefPresetId("arduino-uno");
+                      setCalLengthMm("68.6");
+                      setCalWidthMm("53.4");
+                    }
                   }
                   setAiEngine(`Hugging Face · ${det.model.split("/").pop()}`);
                   setScanMessage(

@@ -9,6 +9,7 @@ import { HudHeader } from "@/components/ui/HudHeader";
 import { HudButton } from "@/components/ui/HudButton";
 import { HudBadge } from "@/components/ui/HudBadge";
 import { classifyMaterialVision } from "@/utils/aiClient";
+import { classifyPcbSignatureFromPixels } from "@/utils/browserHf";
 import {
   SURFACE_PROFILES,
   SurfaceProfile,
@@ -178,12 +179,16 @@ export default function SurfaceProfilePage() {
       setAiReady(true);
     };
 
-    if (hfLabel && /smartphone|cell phone|phone|polymer|acrylic/i.test(hfLabel)) {
-      applyGuess("acrylic", `VISION: ${hfLabel.toUpperCase()}`, 96);
+    if (hfLabel && /esp32|arduino|uno|pcb|fr-4/i.test(hfLabel)) {
+      applyGuess("fr4", `VISION: ${hfLabel.toUpperCase()}`, 95);
       return;
     }
 
     if (!thumb) {
+      if (hfLabel && /smartphone|cell phone|phone|polymer|acrylic/i.test(hfLabel)) {
+        applyGuess("acrylic", `VISION: ${hfLabel.toUpperCase()}`, 94);
+        return;
+      }
       if (hf && (hf === "fr4" || hf === "al6061" || hf === "steel" || hf === "acrylic")) {
         applyGuess(hf, `VISION: ${(hfLabel ?? hf).toUpperCase()}`, 90);
       } else {
@@ -194,7 +199,7 @@ export default function SurfaceProfilePage() {
 
     const img = new Image();
     img.onload = async () => {
-      const S = 48;
+      const S = 64;
       const c = document.createElement("canvas");
       c.width = S;
       c.height = S;
@@ -204,6 +209,16 @@ export default function SurfaceProfilePage() {
         return;
       }
       ctx.drawImage(img, 0, 0, S, S);
+      const pxData = ctx.getImageData(0, 0, S, S).data;
+      const pcbSig = classifyPcbSignatureFromPixels(pxData, S);
+      if (pcbSig && pcbSig.materialId === "fr4") {
+        applyGuess("fr4", pcbSig.label.toUpperCase(), Math.round(pcbSig.score * 100));
+        return;
+      }
+      if (hfLabel && /smartphone|cell phone|phone|polymer|acrylic/i.test(hfLabel)) {
+        applyGuess("acrylic", `VISION: ${hfLabel.toUpperCase()}`, 94);
+        return;
+      }
       const feats = extract12OpticalFeatures(ctx, S);
       const res = await classifyMaterialVision(feats);
       applyGuess(res.materialId, "MaterialVisionNet-32k Match", Math.round(res.confidence));

@@ -6,6 +6,7 @@ import {
   computeQuadGeometry,
   computeScaleCalibration,
 } from "../src/utils/visualInspection.ts";
+import { classifyPcbSignatureFromPixels } from "../src/utils/browserHf.ts";
 
 test("computeScaleCalibration returns uncalibrated when no reference is provided", () => {
   const quad = [
@@ -114,4 +115,47 @@ test("analyzeEulerianFrameSequence rejects featureless frame and heavy shake, ve
   assert.equal(validRes.steadyFraming, true);
   assert.ok(validRes.spatialContrast > 20);
   assert.equal(validRes.dominantOscHz, 4);
+});
+
+test("classifyPcbSignatureFromPixels distinguishes Arduino Uno and ESP32 DevKit", () => {
+  const S = 64;
+  // 1. Synthetic Arduino Uno: teal solder mask (RGB 0, 128, 134) + bright silver USB port + pin headers
+  const uno = new Uint8ClampedArray(S * S * 4);
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const idx = (y * S + x) * 4;
+      const isUsb = x < 14 && y >= 14 && y <= 34;
+      const isPin = y < 6 || y > S - 7;
+      if (isUsb) {
+        uno[idx] = 200; uno[idx + 1] = 205; uno[idx + 2] = 210;
+      } else if (isPin && x % 4 < 2) {
+        uno[idx] = 210; uno[idx + 1] = 175; uno[idx + 2] = 60;
+      } else {
+        uno[idx] = 4; uno[idx + 1] = 126; uno[idx + 2] = 132;
+      }
+      uno[idx + 3] = 255;
+    }
+  }
+  const unoRes = classifyPcbSignatureFromPixels(uno, S);
+  assert.ok(unoRes && unoRes.materialId === "fr4" && unoRes.label.includes("Arduino Uno"));
+
+  // 2. Synthetic ESP32 DevKit: matte-black PCB + bright silver RF shield can + gold header pins
+  const esp = new Uint8ClampedArray(S * S * 4);
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const idx = (y * S + x) * 4;
+      const isShield = x >= 4 && x <= 22 && y >= 14 && y <= 50;
+      const isHeader = (y < 6 || y > S - 7) && x % 4 < 2;
+      if (isShield) {
+        esp[idx] = 195; esp[idx + 1] = 200; esp[idx + 2] = 205;
+      } else if (isHeader) {
+        esp[idx] = 215; esp[idx + 1] = 175; esp[idx + 2] = 55;
+      } else {
+        esp[idx] = 26; esp[idx + 1] = 28; esp[idx + 2] = 32;
+      }
+      esp[idx + 3] = 255;
+    }
+  }
+  const espRes = classifyPcbSignatureFromPixels(esp, S);
+  assert.ok(espRes && espRes.materialId === "fr4" && espRes.label.includes("ESP32"));
 });

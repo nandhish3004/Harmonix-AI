@@ -11,6 +11,8 @@ export interface Point2D {
 
 export type ReferencePresetId =
   | "uncalibrated"
+  | "arduino-uno"
+  | "esp32-devkit"
   | "id1-card"
   | "a4-sheet"
   | "coin-27"
@@ -35,6 +37,22 @@ export const REFERENCE_PRESETS: ReferencePreset[] = [
     widthMm: null,
     heightMm: null,
     note: "No physical scale assumed. Set a reference or known edge for mm.",
+  },
+  {
+    id: "arduino-uno",
+    label: "Arduino Uno PCB (68.6 × 53.4 mm)",
+    shortLabel: "Arduino Uno",
+    widthMm: 68.6,
+    heightMm: 53.4,
+    note: "Standard Arduino Uno R3/R4 form factor (68.6 × 53.4 mm).",
+  },
+  {
+    id: "esp32-devkit",
+    label: "ESP32 DevKit PCB (52.0 × 28.0 mm)",
+    shortLabel: "ESP32 DevKit",
+    widthMm: 52.0,
+    heightMm: 28.0,
+    note: "Standard 30/38-pin ESP32 DevKitC / NodeMCU (~52.0 × 28.0 mm).",
   },
   {
     id: "id1-card",

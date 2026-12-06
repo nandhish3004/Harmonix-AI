@@ -104,6 +104,21 @@ function mapMobileVitPrediction(
 } | null {
   for (const p of preds.slice(0, 5)) {
     const l = p.label.toLowerCase();
+    // Never let generic COCO "cell phone" / "remote" override an optically matched PCB / ESP32 / Arduino signature
+    if (
+      surface &&
+      surface.materialId === "fr4" &&
+      (surface.label.includes("ESP32") ||
+        surface.label.includes("Arduino") ||
+        surface.label.includes("PCB")) &&
+      (PHONE_KEYWORDS.some((kw) => l.includes(kw)) || l.includes("remote"))
+    ) {
+      return {
+        label: surface.label,
+        score: Math.max(0.88, surface.score),
+        materialId: "fr4",
+      };
+    }
     if (PHONE_KEYWORDS.some((kw) => l.includes(kw))) {
       return {
         label: "Smartphone / Polymer-Alloy Chassis",
@@ -135,6 +150,184 @@ function mapMobileVitPrediction(
     }
   }
   return null;
+}
+
+export function classifyPcbSignatureFromPixels(
+  data: Uint8ClampedArray,
+  size: number
+): SurfaceClassification | null {
+  const total = size * size;
+  if (total < 64) return null;
+
+  let sumR = 0,
+    sumG = 0,
+    sumB = 0,
+    sumL = 0,
+    sumS = 0;
+  let greenPcbPx = 0,
+    tealPcbPx = 0,
+    bluePcbPx = 0,
+    darkMaskPx = 0,
+    silverCanPx = 0,
+    goldPinPx = 0,
+    woodPx = 0,
+    specPx = 0;
+  let edgeVarSum = 0;
+  let prevRowLum = 0;
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const i = (y * size + x) * 4;
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
+
+      sumR += r;
+      sumG += g;
+      sumB += b;
+      sumL += lum / 255;
+      sumS += sat;
+
+      // 1. Arduino Uno cyan/teal solder mask (e.g. #008184 / #00979D) or deep blue dev-board mask
+      if (b >= r + 14 && g >= r + 10 && g <= b + 28) {
+        tealPcbPx++;
+      } else if (b > r + 20 && b > g + 8) {
+        bluePcbPx++;
+      }
+      // 2. Classic green FR-4 solder mask
+      if (g > r + 12 && g > b + 4) {
+        greenPcbPx++;
+      }
+      // 3. ESP32 / NodeMCU matte-black / dark-charcoal solder mask + metallic RF shield / gold header pins
+      if (lum < 85 && sat < 0.3) {
+        darkMaskPx++;
+      }
+      if (lum >= 165 && sat < 0.18) {
+        silverCanPx++;
+      }
+      if (r > g + 10 && g > b + 12 && lum > 65 && lum < 230) {
+        goldPinPx++;
+      }
+      // 4. Warm wood / phenolic tones
+      if (r > g + 12 && g > b + 8 && sat >= 0.16 && sat <= 0.68 && lum > 55 && lum < 210) {
+        woodPx++;
+      }
+      if (lum >= 228) {
+        specPx++;
+      }
+
+      if (x > 0) {
+        edgeVarSum += Math.abs(lum - prevRowLum);
+      }
+      prevRowLum = lum;
+    }
+  }
+
+  const meanR = sumR / total;
+  const meanG = sumG / total;
+  const meanB = sumB / total;
+  const meanL = sumL / total;
+  const meanS = sumS / total;
+
+  const tealRatio = tealPcbPx / total;
+  const blueRatio = bluePcbPx / total;
+  const greenRatio = greenPcbPx / total;
+  const darkRatio = darkMaskPx / total;
+  const silverRatio = silverCanPx / total;
+  const goldRatio = goldPinPx / total;
+  const pcbRatio = greenRatio + tealRatio + blueRatio;
+  const woodRatio = woodPx / total;
+  const specRatio = specPx / total;
+  const edgeVar = edgeVarSum / Math.max(1, total - size);
+
+  // Explicit Arduino Uno / Teal-Cyan PCB match
+  if (tealRatio >= 0.14 || (blueRatio >= 0.16 && (silverRatio >= 0.03 || goldRatio >= 0.01 || edgeVar >= 8))) {
+    return {
+      label: "Arduino Uno / Teal FR-4 PCB",
+      score: Math.min(0.96, 0.78 + (tealRatio + blueRatio) * 0.35),
+      materialId: "fr4",
+      meanL,
+      meanS,
+      pcbRatio,
+      specRatio,
+    };
+  }
+
+  // Explicit ESP32 DevKit match: dark matte solder mask + bright metallic RF shield can + USB/gold header complexity
+  if (darkRatio >= 0.28 && (silverRatio >= 0.05 || goldRatio >= 0.012) && edgeVar >= 9.5) {
+    return {
+      label: "ESP32 DevKit / Matte-Black PCB",
+      score: Math.min(0.95, 0.76 + silverRatio * 0.45 + goldRatio * 0.5),
+      materialId: "fr4",
+      meanL,
+      meanS,
+      pcbRatio: Math.max(pcbRatio, darkRatio * 0.5 + silverRatio),
+      specRatio,
+    };
+  }
+
+  if (pcbRatio > 0.16 || (meanG > meanR + 12 && meanG > meanB + 4)) {
+    return {
+      label: "FR-4 Printed Circuit Board (PCB)",
+      score: Math.min(0.93, 0.74 + pcbRatio * 0.45),
+      materialId: "fr4",
+      meanL,
+      meanS,
+      pcbRatio,
+      specRatio,
+    };
+  }
+
+  if (meanS < 0.17 && meanL >= 0.44 && (specRatio > 0.03 || edgeVar < 16)) {
+    return {
+      label: "6061-T6 Aluminium Plate",
+      score: Math.min(0.89, 0.68 + (1 - meanS) * 0.2),
+      materialId: "al6061",
+      meanL,
+      meanS,
+      pcbRatio,
+      specRatio,
+    };
+  }
+
+  if (meanS < 0.19 && meanL < 0.4) {
+    return {
+      label: "A36 Structural Steel Plate",
+      score: Math.min(0.88, 0.68 + (0.45 - meanL) * 0.45),
+      materialId: "steel",
+      meanL,
+      meanS,
+      pcbRatio,
+      specRatio,
+    };
+  }
+
+  if (woodRatio > 0.32) {
+    return {
+      label: "Wood / Composite Board",
+      score: Math.min(0.86, 0.66 + woodRatio * 0.35),
+      materialId: "fr4",
+      meanL,
+      meanS,
+      pcbRatio,
+      specRatio,
+    };
+  }
+
+  return {
+    label: "Cast Acrylic / Polymer Sheet",
+    score: Math.min(0.85, 0.65 + (specRatio > 0.03 ? 0.14 : 0.08)),
+    materialId: "acrylic",
+    meanL,
+    meanS,
+    pcbRatio,
+    specRatio,
+  };
 }
 
 /**
@@ -169,123 +362,7 @@ export async function analyzeSurfaceMaterial(
     }
 
     const { data } = ctx.getImageData(0, 0, size, size);
-    const total = size * size;
-    let sumR = 0,
-      sumG = 0,
-      sumB = 0,
-      sumL = 0,
-      sumS = 0;
-    let pcbPx = 0,
-      woodPx = 0,
-      specPx = 0;
-    let edgeVarSum = 0;
-    let prevRowLum = 0;
-
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        const i = (y * size + x) * 4;
-        const r = data[i];
-        const g = data[i + 1];
-        const b = data[i + 2];
-
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        const maxC = Math.max(r, g, b);
-        const minC = Math.min(r, g, b);
-        const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
-
-        sumR += r;
-        sumG += g;
-        sumB += b;
-        sumL += lum / 255;
-        sumS += sat;
-
-        // Green/teal/blue solder-mask PCB signatures
-        if ((g > r + 12 && g > b + 4) || (b > r + 16 && g > r + 8)) {
-          pcbPx++;
-        }
-        // Warm organic wood / phenolic composite tones
-        if (r > g + 12 && g > b + 8 && sat >= 0.16 && sat <= 0.68 && lum > 55 && lum < 210) {
-          woodPx++;
-        }
-        // Bright specular reflection pixels
-        if (lum >= 228) {
-          specPx++;
-        }
-
-        if (x > 0) {
-          edgeVarSum += Math.abs(lum - prevRowLum);
-        }
-        prevRowLum = lum;
-      }
-    }
-
-    const meanR = sumR / total;
-    const meanG = sumG / total;
-    const meanB = sumB / total;
-    const meanL = sumL / total;
-    const meanS = sumS / total;
-    const pcbRatio = pcbPx / total;
-    const woodRatio = woodPx / total;
-    const specRatio = specPx / total;
-    const edgeVar = edgeVarSum / Math.max(1, total - size);
-
-    if (pcbRatio > 0.22 || (meanG > meanR + 12 && meanG > meanB + 4)) {
-      return {
-        label: "FR-4 Printed Circuit Board (PCB)",
-        score: Math.min(0.92, 0.72 + pcbRatio * 0.45),
-        materialId: "fr4",
-        meanL,
-        meanS,
-        pcbRatio,
-        specRatio,
-      };
-    }
-
-    if (meanS < 0.17 && meanL >= 0.44 && (specRatio > 0.03 || edgeVar < 16)) {
-      return {
-        label: "6061-T6 Aluminium Plate",
-        score: Math.min(0.89, 0.68 + (1 - meanS) * 0.2),
-        materialId: "al6061",
-        meanL,
-        meanS,
-        pcbRatio,
-        specRatio,
-      };
-    }
-
-    if (meanS < 0.19 && meanL < 0.4) {
-      return {
-        label: "A36 Structural Steel Plate",
-        score: Math.min(0.88, 0.68 + (0.45 - meanL) * 0.45),
-        materialId: "steel",
-        meanL,
-        meanS,
-        pcbRatio,
-        specRatio,
-      };
-    }
-
-    if (woodRatio > 0.32) {
-      return {
-        label: "Wood / Composite Board",
-        score: Math.min(0.86, 0.66 + woodRatio * 0.35),
-        materialId: "fr4",
-        meanL,
-        meanS,
-        pcbRatio,
-        specRatio,
-      };
-    }
-
-    return {
-      label: "Cast Acrylic / Polymer Sheet",
-      score: Math.min(0.85, 0.65 + (specRatio > 0.03 ? 0.14 : 0.08)),
-      materialId: "acrylic",
-      meanL,
-      meanS,
-      pcbRatio,
-      specRatio,
-    };
+    return classifyPcbSignatureFromPixels(data, size);
   } catch {
     return null;
   } finally {
